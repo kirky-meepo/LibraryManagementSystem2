@@ -1,0 +1,201 @@
+-- 04c_5_transaction_pugnaria.sql: TRANSACTION (a loan), owned by Kirk Pugnaria (PC318 Group 7). Table: transaction.
+--   Create  borrow_book                    Issue Book, Walk-in tab   public/librarian/issue.php:34   (works through fn_issue_book_core, 02_routines.sql)
+--   Read    view_transactions              Issued Books              public/librarian/issued.php:40
+--                                          My Borrowed Books         public/member/borrowed.php:13
+--                                          Add fine loan list        public/librarian/fines.php:85
+--                                          Catalog, "You have this book"   public/member/catalog.php:52
+--           fn_get_transaction             one loan                  public/librarian/issued.php:27
+--           fn_list_transactions           the older name of view_transactions (same arguments and columns)
+--   Update  return_book                    Issued Books, Mark returned   public/api/loan_return.php:36   (works through fn_return_book)
+--           mark_overdue_transactions      dashboard, Issued Books, member pages   public/librarian/dashboard.php:12, issued.php:10, src/member.php:64
+--   Delete  delete_wrong_transaction       database only (admin); a returned or lost loan, or one with a fine, is history and stays.
+--                                          The site's role lms_app cannot run it (05_roles.sql); a superuser or lms_owner can, for example in pgAdmin.
+-- The loan statuses are stored in lower case (borrowed, returned, overdue, lost); view_transactions accepts them in any case.
+-- Needs fn_acting_staff (04c_1_helpers.sql) and, at run time, fn_check_staff (02_routines.sql) and fn_check_shift (04d_security.sql).
+-- Read only, to try in pgAdmin:   SELECT * FROM lms.view_transactions('all', NULL, NULL, NULL, NULL, NULL, 10, 0);
+-- With row level security on and nobody acting, the read routines (view_transactions, fn_get_transaction) show nothing: they
+-- take no staff id, so set app.actor_type and app.actor_id first (in the same transaction or statement; pgAdmin autocommits).
+-- How it runs: reset.ps1 loads every database/0*.sql in file-name order (this one after 04b_auth.sql, before 04d_security.sql).
+-- In pgAdmin, connected to the built database, the whole file can be run again: it only uses CREATE OR REPLACE.
+-- Path of every call: page (button) -> PHP file -> one prepared statement inside tx() (src/auth.php, db_tx() in src/db.php sets
+-- app.actor_type and app.actor_id) -> the routine below -> the table and a row in audit_log. Line numbers are from this build.
+
+SET search_path = lms, public;
+SET client_min_messages = warning;
+
+-- ---------------------------------------------------------------------------
+-- Create
+-- ---------------------------------------------------------------------------
+
+-- borrow_book: lend one copy. Inserts the loan as 'borrowed' and takes one copy off the shelf (copies_available - 1).
+-- p_due_date is optional (the loan period from Settings when empty). INOUT p_transaction_id hands back the new loan's id.
+-- A teacher borrows with p_student_id NULL and p_teacher_id set.
+CREATE OR REPLACE PROCEDURE borrow_book(p_student_id int, p_book_id int, p_staff_id int, p_due_date date DEFAULT NULL,
+                                        INOUT p_transaction_id int DEFAULT NULL, p_teacher_id int DEFAULT NULL)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = lms, pg_temp AS $$
+DECLARE
+  v_type text := coalesce(current_setting('app.actor_type', true), '');
+  v_id   text := coalesce(current_setting('app.actor_id', true), '');
+BEGIN
+  -- Nobody signed in (pgAdmin): act as this staff member for the call, so row level security lets the routine read
+  -- and write loans and the audit row names the staff member. Whoever was acting is put back afterwards.
+  IF v_type = '' AND p_staff_id IS NOT NULL THEN
+    PERFORM set_config('app.actor_type', 'staff', true), set_config('app.actor_id', p_staff_id::text, true);
+  END IF;
+  p_transaction_id := fn_issue_book_core(p_student_id, p_teacher_id, p_book_id, p_staff_id, p_due_date);
+  PERFORM set_config('app.actor_type', v_type, true), set_config('app.actor_id', v_id, true);
+END $$;
+
+-- ---------------------------------------------------------------------------
+-- Read
+-- ---------------------------------------------------------------------------
+
+-- Issued Books and My Borrowed Books. p_status: borrowed, overdue, returned, lost (as shown, so a borrowed loan past
+-- its due date counts as overdue), active (borrowed or overdue), past (returned or lost), or NULL / all.
+-- Members always pass their own id from the session.
+-- view_transactions (Doc 1): the Read function for loans. It reads v_loan_detail, which inner-joins book and staff and
+-- left-joins student and teacher (a loan has exactly one of the two borrowers). p_status is case-insensitive and also
+-- takes active (borrowed + overdue) and past (returned + lost); p_search looks in the borrower's name and email and
+-- the title. The first two arguments are the ones the document names; the rest filter and page.
+CREATE OR REPLACE FUNCTION view_transactions(p_status text DEFAULT NULL, p_search text DEFAULT NULL,
+                                                p_date_from date DEFAULT NULL, p_date_to date DEFAULT NULL,
+                                                p_student_id int DEFAULT NULL, p_teacher_id int DEFAULT NULL,
+                                                p_limit int DEFAULT 25, p_offset int DEFAULT 0)
+RETURNS TABLE (transaction_id int, student_id int, teacher_id int, book_id int, staff_id int, request_id int,
+               date_borrowed date, due_date date, date_returned date, status text, display_status text,
+               borrower_type text, borrower_id int, borrower_first_name text, borrower_name text, borrower_email text,
+               book_title text, book_author text, isbn text, replacement_cost numeric, issued_by_name text,
+               days_late int, days_left int, fine_so_far numeric, fines_total numeric, fines_unpaid numeric, total_count bigint)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = lms, pg_temp AS $$
+  SELECT v.transaction_id, v.student_id, v.teacher_id, v.book_id, v.staff_id, v.request_id,
+         v.date_borrowed, v.due_date, v.date_returned, v.status::text, v.display_status::text,
+         v.borrower_type, v.borrower_id, v.borrower_first_name::text, v.borrower_name::text, v.borrower_email::text,
+         v.book_title::text, v.book_author::text, v.isbn::text, v.replacement_cost::numeric, v.issued_by_name::text,
+         v.days_late, v.days_left, v.fine_so_far::numeric, v.fines_total::numeric, v.fines_unpaid::numeric,
+         count(*) OVER ()
+    FROM v_loan_detail v
+   WHERE (p_status IS NULL OR lower(p_status) = 'all' OR v.display_status = lower(p_status)
+          OR (lower(p_status) = 'active' AND v.status IN ('borrowed', 'overdue'))
+          OR (lower(p_status) = 'past' AND v.status IN ('returned', 'lost')))
+     AND (p_date_from IS NULL OR v.date_borrowed >= p_date_from)
+     AND (p_date_to IS NULL OR v.date_borrowed <= p_date_to)
+     AND (p_student_id IS NULL OR v.student_id = p_student_id)
+     AND (p_teacher_id IS NULL OR v.teacher_id = p_teacher_id)
+     AND (coalesce(btrim(p_search), '') = '' OR v.borrower_name ILIKE fn_like(btrim(p_search))
+          OR v.borrower_email ILIKE fn_like(btrim(p_search)) OR v.book_title ILIKE fn_like(btrim(p_search)))
+   ORDER BY CASE WHEN lower(p_status) IN ('borrowed', 'active') THEN v.due_date END,
+            CASE WHEN lower(p_status) = 'overdue' THEN v.days_late END DESC,
+            CASE WHEN lower(p_status) IN ('borrowed', 'active', 'overdue') THEN v.transaction_id END,
+            coalesce(v.date_returned, v.due_date) DESC, v.transaction_id DESC
+   LIMIT fn_page_limit(p_limit) OFFSET fn_page_offset(p_offset)
+$$;
+
+-- The older name of view_transactions: the same arguments and columns. Kept for the tests and any code that still uses it.
+CREATE OR REPLACE FUNCTION fn_list_transactions(p_status text DEFAULT NULL, p_search text DEFAULT NULL,
+                                                p_date_from date DEFAULT NULL, p_date_to date DEFAULT NULL,
+                                                p_student_id int DEFAULT NULL, p_teacher_id int DEFAULT NULL,
+                                                p_limit int DEFAULT 25, p_offset int DEFAULT 0)
+RETURNS TABLE (transaction_id int, student_id int, teacher_id int, book_id int, staff_id int, request_id int,
+               date_borrowed date, due_date date, date_returned date, status text, display_status text,
+               borrower_type text, borrower_id int, borrower_first_name text, borrower_name text, borrower_email text,
+               book_title text, book_author text, isbn text, replacement_cost numeric, issued_by_name text,
+               days_late int, days_left int, fine_so_far numeric, fines_total numeric, fines_unpaid numeric, total_count bigint)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = lms, pg_temp AS $$
+  SELECT * FROM view_transactions(p_status, p_search, p_date_from, p_date_to, p_student_id, p_teacher_id, p_limit, p_offset)
+$$;
+
+CREATE OR REPLACE FUNCTION fn_get_transaction(p_transaction_id int)
+RETURNS TABLE (transaction_id int, student_id int, teacher_id int, book_id int, staff_id int, request_id int,
+               date_borrowed date, due_date date, date_returned date, status text, display_status text,
+               borrower_type text, borrower_id int, borrower_first_name text, borrower_name text, borrower_email text,
+               book_title text, book_author text, isbn text, replacement_cost numeric, issued_by_name text,
+               days_late int, days_left int, fine_so_far numeric, fines_total numeric, fines_unpaid numeric)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = lms, pg_temp AS $$
+  SELECT v.transaction_id, v.student_id, v.teacher_id, v.book_id, v.staff_id, v.request_id,
+         v.date_borrowed, v.due_date, v.date_returned, v.status::text, v.display_status::text,
+         v.borrower_type, v.borrower_id, v.borrower_first_name::text, v.borrower_name::text, v.borrower_email::text,
+         v.book_title::text, v.book_author::text, v.isbn::text, v.replacement_cost::numeric, v.issued_by_name::text,
+         v.days_late, v.days_left, v.fine_so_far::numeric, v.fines_total::numeric, v.fines_unpaid::numeric
+    FROM v_loan_detail v WHERE v.transaction_id = p_transaction_id
+$$;
+
+-- ---------------------------------------------------------------------------
+-- Update: return, mark overdue
+-- ---------------------------------------------------------------------------
+
+-- return_book: bring a loan back. Sets 'returned' and puts the copy back (copies_available + 1). Late days, damage and
+-- loss make fines exactly as fn_return_book does. p_staff_id defaults to the signed-in staff member. INOUT p_fine_id
+-- hands back the id of the first fine made, or NULL when there is none.
+CREATE OR REPLACE PROCEDURE return_book(p_transaction_id int, p_staff_id int DEFAULT NULL, p_condition text DEFAULT 'good',
+                                        p_damage_amount numeric DEFAULT NULL, INOUT p_fine_id int DEFAULT NULL)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = lms, pg_temp AS $$
+DECLARE
+  v_staff int := fn_acting_staff(p_staff_id);
+  v_type  text := coalesce(current_setting('app.actor_type', true), '');
+  v_id    text := coalesce(current_setting('app.actor_id', true), '');
+BEGIN
+  -- Nobody signed in (pgAdmin): act as this staff member for the call (see borrow_book), then put the settings back.
+  IF v_type = '' THEN
+    PERFORM set_config('app.actor_type', 'staff', true), set_config('app.actor_id', v_staff::text, true);
+  END IF;
+  p_fine_id := fn_return_book(p_transaction_id, v_staff, p_condition, p_damage_amount);
+  PERFORM set_config('app.actor_type', v_type, true), set_config('app.actor_id', v_id, true);
+END $$;
+
+-- mark_overdue_transactions: every 'borrowed' loan past its due date becomes 'overdue'. Returns how many changed.
+-- The system is the actor, so the audit rows say so (whoever was acting is put back afterwards).
+CREATE OR REPLACE FUNCTION mark_overdue_transactions() RETURNS int
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = lms, pg_temp AS $$
+DECLARE
+  v_type text := coalesce(current_setting('app.actor_type', true), '');
+  v_id   text := coalesce(current_setting('app.actor_id', true), '');
+  v_n    int;
+BEGIN
+  PERFORM set_config('app.actor_type', 'system', true), set_config('app.actor_id', '', true);
+  UPDATE transaction SET status = 'overdue' WHERE status = 'borrowed' AND due_date < current_date;
+  GET DIAGNOSTICS v_n = ROW_COUNT;
+  PERFORM set_config('app.actor_type', v_type, true), set_config('app.actor_id', v_id, true);
+  RETURN v_n;
+END $$;
+
+-- delete_wrong_transaction: remove a loan that was entered by mistake. The one place a loan can be deleted, and only
+-- while it is not history: an admin, a loan that is still out (not returned, not lost) and has no fine. The copy goes back
+-- on the shelf (copies_available + 1), the request it came from (if any) is cancelled with a note, and the audit trail
+-- keeps the whole deleted row with the admin as the actor, so nothing disappears without a trace.
+CREATE OR REPLACE PROCEDURE delete_wrong_transaction(p_transaction_id int, p_staff_id int DEFAULT NULL)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = lms, pg_temp AS $$
+DECLARE
+  v_staff int := fn_acting_staff(p_staff_id);
+  t       transaction%ROWTYPE;
+  v_type  text := coalesce(current_setting('app.actor_type', true), '');
+  v_id    text := coalesce(current_setting('app.actor_id', true), '');
+BEGIN
+  -- Nobody signed in (pgAdmin): act as this staff member from the start, before the first read, or row level security
+  -- hides the loan from this routine ("does not exist"). The settings are put back at the end.
+  IF v_type = '' THEN
+    PERFORM set_config('app.actor_type', 'staff', true), set_config('app.actor_id', v_staff::text, true);
+  END IF;
+  PERFORM fn_check_staff(v_staff, true);
+  PERFORM fn_check_shift(v_staff);
+  SELECT * INTO t FROM transaction x WHERE x.transaction_id = p_transaction_id FOR UPDATE;
+  IF NOT FOUND THEN
+    PERFORM fn_rule('That loan does not exist.', 'LM002');
+  END IF;
+  IF t.status IN ('returned', 'lost') THEN
+    PERFORM fn_rule(format('This loan is already %s. A finished loan is history and stays.', t.status));
+  END IF;
+  IF EXISTS (SELECT 1 FROM fine f WHERE f.transaction_id = t.transaction_id) THEN
+    PERFORM fn_rule('This loan has a fine, so it is part of the money history and cannot be deleted.');
+  END IF;
+
+  PERFORM 1 FROM book b WHERE b.book_id = t.book_id FOR UPDATE;
+  UPDATE book SET copies_available = copies_available + 1 WHERE book_id = t.book_id;
+  UPDATE book_request
+     SET status = 'cancelled', date_decided = now(), decided_by_id = v_staff, decision_note = 'The loan was removed as a mistake'
+   WHERE request_id = t.request_id AND status = 'fulfilled';
+
+  -- Whoever calls this (the site, or pgAdmin with no actor set), the delete is recorded as this admin's.
+  PERFORM set_config('app.actor_type', 'staff', true), set_config('app.actor_id', v_staff::text, true);
+  DELETE FROM transaction WHERE transaction_id = t.transaction_id;
+  PERFORM set_config('app.actor_type', v_type, true), set_config('app.actor_id', v_id, true);
+END $$;

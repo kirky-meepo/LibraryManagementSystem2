@@ -1,0 +1,6 @@
+.env
+*.log
+storage/logs/
+storage/outbox/*
+!storage/outbox/.gitkeep
+
