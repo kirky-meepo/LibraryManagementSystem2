@@ -38,7 +38,7 @@ function activity_rows(array $filters, int $limit, int $offset = 0): array
                 f.borrower_name AS fine_borrower, f.book_title AS fine_book, f.amount AS fine_amount, f.fine_type,
                 b.title AS book_title,
                 u.full_name AS user_name
-           FROM audit_log a
+           FROM audit_logs a
            LEFT JOIN v_request_detail r ON a.table_name = 'book_request' AND r.request_id::text = a.record_id
            LEFT JOIN v_loan_detail l    ON a.table_name = 'transaction' AND l.transaction_id::text = a.record_id
            LEFT JOIN v_fine_detail f    ON a.table_name = 'fine' AND f.fine_id::text = a.record_id
@@ -55,7 +55,7 @@ function activity_rows(array $filters, int $limit, int $offset = 0): array
 function activity_count(array $filters): int
 {
     [$where, $params] = activity_where($filters);
-    return (int) q_val("SELECT count(*) FROM audit_log a WHERE $where", $params);
+    return (int) q_val("SELECT count(*) FROM audit_logs a WHERE $where", $params);
 }
 
 /** WHERE clause for the filters. Only fixed SQL text is joined; every value is a bound parameter. */

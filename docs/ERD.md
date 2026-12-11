@@ -120,7 +120,7 @@ erDiagram
         text setting_value
         text description
     }
-    audit_log {
+    audit_logs {
         bigint audit_id PK
         varchar actor_type
         int actor_id
@@ -201,7 +201,7 @@ erDiagram
     staff        |o--o{ user_otps : "gets a code"
 ```
 
-`message_template`, `library_setting`, `audit_log`, `login_attempt`, `security_switch` (the two switches of the extra security layer) and `app_session` (sessions when SESSION_DRIVER=db) and `account_presence` (who is signed in now) stand alone. Routines read the templates and settings by key, the audit trigger writes `audit_log`, and the sign-in routines in `04b_auth.sql` write `login_attempt`. `password_reset` belongs to exactly one student, teacher or staff member and is deleted with them; it has no audit trigger, because the trigger would copy the token hash.
+`message_template`, `library_setting`, `audit_logs`, `login_attempt`, `security_switch` (the two switches of the extra security layer) and `app_session` (sessions when SESSION_DRIVER=db) and `account_presence` (who is signed in now) stand alone. Routines read the templates and settings by key, the audit trigger writes `audit_logs`, and the sign-in routines in `04b_auth.sql` write `login_attempt`. `password_reset` belongs to exactly one student, teacher or staff member and is deleted with them; it has no audit trigger, because the trigger would copy the token hash.
 
 ## How the request, loan and fine flow connects the tables
 

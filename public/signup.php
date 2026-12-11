@@ -50,12 +50,12 @@ if (is_post()) {
         ];
         try {
             if (passwords_in_db()) {
-                // pgcrypto hashes the password in the database. fn_register_user never raises an error, so the
+                // pgcrypto hashes the password in the database. register_user never raises an error, so the
                 // password cannot end up in an error log; it returns a status instead.
-                $r = q_row('SELECT * FROM fn_register_user(:type, :first, :middle, :last, :email, :pw, :course, :year, :dept, :phone, CAST(:ip AS inet))',
+                $r = q_row('SELECT * FROM register_user(:type, :first, :middle, :last, :email, :pw, :course, :year, :dept, :phone, CAST(:ip AS inet))',
                            $args + [':pw' => $password]);
                 if (($r['status'] ?? 'error') === 'error') {
-                    log_line('sign-up: fn_register_user failed, SQLSTATE ' . ($r['error_code'] ?? 'unknown'));
+                    log_line('sign-up: register_user failed, SQLSTATE ' . ($r['error_code'] ?? 'unknown'));
                 }
                 if (($r['status'] ?? '') !== 'ok') {
                     throw new RuntimeException(($r['status'] ?? '') === 'rule' ? (string) $r['message'] : 'The account could not be created. Please try again.');

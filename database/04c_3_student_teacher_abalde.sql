@@ -11,7 +11,7 @@
 -- How it runs: reset.ps1 loads every database/0*.sql in file-name order (this one after 04b_auth.sql, before 04d_security.sql).
 -- In pgAdmin, connected to the built database, the whole file can be run again: it only uses CREATE OR REPLACE.
 -- Path of every call: page (button) -> PHP file -> one prepared statement inside tx() (src/auth.php, db_tx() in src/db.php sets
--- app.actor_type and app.actor_id) -> the routine below -> the table and a row in audit_log. Line numbers are from this build.
+-- app.actor_type and app.actor_id) -> the routine below -> the table and a row in audit_logs. Line numbers are from this build.
 
 SET search_path = lms, public;
 SET client_min_messages = warning;

@@ -27,12 +27,12 @@ CREATE FUNCTION pg_temp.at(p_days_ago int, p_time time) RETURNS timestamptz LANG
 $$;
 
 CREATE TEMP TABLE seed_cursor (last_id bigint NOT NULL);
-INSERT INTO seed_cursor SELECT coalesce(max(audit_id), 0) FROM lms.audit_log;
+INSERT INTO seed_cursor SELECT coalesce(max(audit_id), 0) FROM lms.audit_logs;
 CREATE TEMP TABLE seed_start AS SELECT last_id AS audit_from FROM seed_cursor;
 CREATE FUNCTION pg_temp.stamp(p_at timestamptz) RETURNS void LANGUAGE plpgsql AS $$
 BEGIN
-  UPDATE lms.audit_log SET created_at = p_at WHERE audit_id > (SELECT last_id FROM seed_cursor);
-  UPDATE seed_cursor SET last_id = (SELECT coalesce(max(audit_id), 0) FROM lms.audit_log);
+  UPDATE lms.audit_logs SET created_at = p_at WHERE audit_id > (SELECT last_id FROM seed_cursor);
+  UPDATE seed_cursor SET last_id = (SELECT coalesce(max(audit_id), 0) FROM lms.audit_logs);
 END $$;
 
 -- ---------------------------------------------------------------------------
@@ -280,7 +280,7 @@ BEGIN
     UPDATE book SET date_added = current_date - r.added WHERE book_id = v_id;
     UPDATE seed_book SET book_id = v_id WHERE code = r.code;
     -- The "added" row in the audit trail shows the book as it was really added.
-    UPDATE audit_log
+    UPDATE audit_logs
        SET detail = detail || jsonb_build_object('date_added', current_date - r.added, 'copy_limit', coalesce(r.lim, 5))
      WHERE audit_id > (SELECT last_id FROM seed_cursor) AND table_name = 'book' AND action = 'insert';
     PERFORM pg_temp.stamp(pg_temp.at(r.added, time '08:40' + (n % 9) * interval '37 minutes'));
@@ -288,7 +288,7 @@ BEGIN
 END $$;
 
 -- The date and limit moves above are part of building the catalog, not events in it.
-DELETE FROM audit_log a
+DELETE FROM audit_logs a
  WHERE a.audit_id > (SELECT audit_from FROM seed_start)
    AND a.action = 'update'
    AND NOT EXISTS (SELECT 1 FROM jsonb_object_keys(a.detail) k WHERE k NOT IN ('date_added', 'copy_limit'));

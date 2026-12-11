@@ -1,6 +1,9 @@
--- 04d_security.sql: the extra security layer (docs/HARDENING.md, "Extra security (optional)").
---   1. pgcrypto: passwords hashed and checked inside the database (fn_register_user, fn_authenticate_user).
---   2. One-time sign-in codes (OTP): fn_generate_otp, fn_verify_otp.
+-- 04d_security.sql: the extra security layer (docs/HARDENING.md, "Extra security (optional)"). The four security routines carry the
+-- names the class document (Doc 2, Database Security) uses: register_user, authenticate_user, generate_otp and verify_otp.
+-- The Doc 1 and Doc 3 routines are in the member files: borrow_book, return_book, mark_overdue_transactions,
+-- delete_wrong_transaction and view_transactions in 04c_5, fn_delete_book in 04c_2, fn_delete_fine in 04c_6.
+--   1. pgcrypto: passwords hashed and checked inside the database (register_user, authenticate_user).
+--   2. One-time sign-in codes (OTP): generate_otp, verify_otp.
 --   3. Row level security on requests, loans, fines and messages, and a business-hours rule.
 -- Everything here is OFF by default: the site keeps working exactly as before until a switch is turned on.
 -- Every routine is SECURITY DEFINER, owned by lms_owner (05_roles.sql), with a fixed search_path.
@@ -26,7 +29,7 @@ $$;
 -- after the person is fully signed in (after the one-time code, when that is on).
 -- status: ok | wrong | locked | inactive | error. Always exactly one row, never an error. On error, error_code is the
 -- SQLSTATE of what went wrong (five characters, never a password) so the site can log why.
-CREATE OR REPLACE FUNCTION fn_authenticate_user(p_email text, p_ip inet, p_kind text, p_password text)
+CREATE OR REPLACE FUNCTION authenticate_user(p_email text, p_ip inet, p_kind text, p_password text)
 RETURNS TABLE (status text, tries_left int, lock_minutes int, user_type text, user_id int, role text,
                display_name text, must_change_password boolean, error_code text)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = lms, pg_temp AS $$
@@ -80,7 +83,7 @@ END $$;
 
 -- Sign up with the password hashed by crypt(). The rules are fn_register_member's (one email per person, never
 -- staff, 5 sign-ups an hour per IP) plus the password length. status: ok | rule (message says what to fix) | error.
-CREATE OR REPLACE FUNCTION fn_register_user(
+CREATE OR REPLACE FUNCTION register_user(
   p_user_type text, p_first_name text, p_middle_name text, p_last_name text, p_email text, p_password text,
   p_course text, p_year_level int, p_department text, p_contact_number text, p_ip inet)
 RETURNS TABLE (status text, user_id int, message text, error_code text)
@@ -111,8 +114,8 @@ BEGIN
 END $$;
 
 -- Nobody but the roles granted in 05_roles.sql may run these.
-REVOKE ALL ON FUNCTION fn_pw_hash(text), fn_authenticate_user(text, inet, text, text),
-  fn_register_user(text, text, text, text, text, text, text, int, text, text, inet)
+REVOKE ALL ON FUNCTION fn_pw_hash(text), authenticate_user(text, inet, text, text),
+  register_user(text, text, text, text, text, text, text, int, text, text, inet)
   FROM PUBLIC;
 
 -- ---------------------------------------------------------------------------
@@ -125,7 +128,7 @@ REVOKE ALL ON FUNCTION fn_pw_hash(text), fn_authenticate_user(text, inet, text, 
 
 -- Make a code for one account. status: ok (code, to_email, to_name and valid_until are filled) | none (no active
 -- account) | limit (5 codes in the last hour) | error. Never raises.
-CREATE OR REPLACE FUNCTION fn_generate_otp(p_user_type text, p_user_id int, p_ip inet)
+CREATE OR REPLACE FUNCTION generate_otp(p_user_type text, p_user_id int, p_ip inet)
 RETURNS TABLE (status text, code text, to_email text, to_name text, valid_until timestamptz, error_code text)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = lms, pg_temp AS $$
 DECLARE
@@ -162,7 +165,7 @@ BEGIN
             CASE WHEN p_user_type = 'staff' THEN p_user_id END,
             extensions.crypt(v_code, extensions.gen_salt('bf', 10)), now() + make_interval(mins => c_minutes), p_ip)
     RETURNING user_otps.expires_at INTO valid_until;
-    INSERT INTO audit_log (actor_type, actor_id, action, table_name, record_id, detail)
+    INSERT INTO audit_logs (actor_type, actor_id, action, table_name, record_id, detail)
     VALUES (p_user_type, p_user_id, 'otp_sent', p_user_type, p_user_id::text, jsonb_build_object('ip', host(p_ip)));
 
     status := 'ok'; code := v_code; to_email := v_acct.email; to_name := v_acct.first_name;
@@ -177,7 +180,7 @@ END $$;
 -- Check a typed code. status: ok | wrong (tries_left says how many tries remain) | locked (5 wrong tries; the code is
 -- cancelled) | expired (no open code: it ran out, was used, or was replaced) | error. Never raises, because the code
 -- is a parameter and a failed statement is logged with its text.
-CREATE OR REPLACE FUNCTION fn_verify_otp(p_user_type text, p_user_id int, p_code text, p_ip inet)
+CREATE OR REPLACE FUNCTION verify_otp(p_user_type text, p_user_id int, p_code text, p_ip inet)
 RETURNS TABLE (status text, tries_left int, error_code text)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = lms, pg_temp AS $$
 DECLARE
@@ -197,14 +200,14 @@ BEGIN
     v_tries := o.tries + 1;
     IF extensions.crypt(regexp_replace(coalesce(p_code, ''), '\s', '', 'g'), o.code_hash) = o.code_hash THEN
       UPDATE user_otps u SET tries = v_tries, used_at = now() WHERE u.otp_id = o.otp_id;
-      INSERT INTO audit_log (actor_type, actor_id, action, table_name, record_id, detail)
+      INSERT INTO audit_logs (actor_type, actor_id, action, table_name, record_id, detail)
       VALUES (p_user_type, p_user_id, 'otp_verified', p_user_type, p_user_id::text, jsonb_build_object('ip', host(p_ip)));
       status := 'ok'; tries_left := c_max_tries - v_tries;
       RETURN NEXT; RETURN;
     END IF;
 
     UPDATE user_otps u SET tries = v_tries, used_at = CASE WHEN v_tries >= c_max_tries THEN now() END WHERE u.otp_id = o.otp_id;
-    INSERT INTO audit_log (actor_type, actor_id, action, table_name, record_id, detail)
+    INSERT INTO audit_logs (actor_type, actor_id, action, table_name, record_id, detail)
     VALUES (p_user_type, p_user_id, 'otp_failed', p_user_type, p_user_id::text,
             jsonb_build_object('ip', host(p_ip), 'tries', v_tries));
     status := CASE WHEN v_tries >= c_max_tries THEN 'locked' ELSE 'wrong' END;
@@ -217,7 +220,7 @@ BEGIN
   END;
 END $$;
 
-REVOKE ALL ON FUNCTION fn_generate_otp(text, int, inet), fn_verify_otp(text, int, text, inet) FROM PUBLIC;
+REVOKE ALL ON FUNCTION generate_otp(text, int, inet), verify_otp(text, int, text, inet) FROM PUBLIC;
 
 -- ---------------------------------------------------------------------------
 -- 3. Row level security (RLS) and the business-hours rule
@@ -364,7 +367,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = lms, pg_temp AS $$
       OR fn_within_shift()
 $$;
 
--- The friendly version for the routines (fn_issue_book, fn_return_book, fn_pay_fine, ...): a rule error that says
+-- The friendly version for the routines (fn_issue_book, return_book, fn_pay_fine, ...): a rule error that says
 -- what is wrong, before the policy below would refuse the row with a generic message.
 CREATE OR REPLACE FUNCTION fn_check_shift(p_staff_id int) RETURNS void
 LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = lms, pg_temp AS $$

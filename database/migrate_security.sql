@@ -3,22 +3,28 @@
 -- WHAT IT DOES: installs pgcrypto in the schema "extensions", adds two tables (user_otps, security_switch) and three
 -- settings rows (shift_start, shift_end, shift_days), then re-runs the routine, view, audit and role files, which only
 -- use CREATE OR REPLACE and DROP ... IF EXISTS. That adds:
---   * the security routines (fn_authenticate_user, fn_register_user, fn_generate_otp, fn_verify_otp, the row level
---     security helpers) and the row level security policies;
+--   * the security routines (authenticate_user, register_user, generate_otp, verify_otp, the row level
+--     security helpers) and the row level security policies (04d_security.sql);
 --   * the class-document routines: borrow_book, return_book, mark_overdue_transactions, delete_wrong_transaction and
 --     view_transactions (04c_5_transaction_pugnaria.sql), fn_delete_book (04c_2_book_surban.sql), fn_delete_fine
---     (04c_6_fine_jaramel.sql), register_user, authenticate_user, generate_otp, verify_otp and the view audit_logs
---     (04e_class_names.sql);
---   and it REPLACES the bodies of these existing routines, with the same names and arguments: fn_issue_book_direct (now
---   calls fn_issue_book_core), fn_list_transactions (now calls view_transactions), sp_mark_overdue (now calls
---   mark_overdue_transactions), and the desk-hours check goes into the six routines that record loans, returns and fines.
--- It also makes an email unique across staff, students and teachers: 04b_auth.sql (re-run below) replaces the trigger
--- function fn_member_email_unique of 01_schema.sql and adds the trigger on staff (01_schema.sql itself is not re-run).
+--     (04c_6_fine_jaramel.sql);
+--   and it RENAMES the table audit_log to audit_logs (the class document's name; the view audit_logs that sat on top
+--   of the old table is dropped, and the primary key, the identity sequence and the NOT NULL constraints are renamed too);
+--   and it REPLACES the bodies of borrow_book and return_book (same names and arguments; each now does the whole job
+--   itself and has the desk-hours check, like the other routines that record loans, returns and fines);
+--   and it DROPS nine routines that only passed the call on or had a second name (see the end of this file):
+--   fn_issue_book_direct and fn_issue_book_core (merged into borrow_book), fn_return_book (merged into return_book),
+--   fn_list_transactions (use view_transactions), sp_mark_overdue (use mark_overdue_transactions), and fn_register_user,
+--   fn_authenticate_user, fn_generate_otp and fn_verify_otp (the routines are now called register_user, authenticate_user,
+--   generate_otp and verify_otp; a database that had thin wrappers under those names gets the real routine in their place).
+-- It also makes an email unique across staff, students and teachers: 04b_auth.sql (re-run below) holds the trigger
+-- function fn_member_email_unique and makes the three triggers on staff, student and teacher (01_schema.sql is not re-run).
 -- Addresses already shared before the migration stay as they are; only a new or changed email is checked. And 05_roles.sql
 -- (re-run below) takes EXECUTE on fn_delete_book, fn_delete_fine and delete_wrong_transaction away from lms_app: no page
 -- calls them, and a superuser or lms_owner still runs them.
--- AFTER IT, this branch's site is required: its Issue Book, Mark returned and overdue refresh call the new routines. The
--- site of main keeps working on a migrated database, so migrate first and deploy the new code afterwards.
+-- AFTER IT, this branch's site is required: its Issue Book, Mark returned and overdue refresh (and, with the security
+-- switches on, its sign-in and sign-up) call the new routines, and the nine routines above are gone, so the older site (main) no longer works on a migrated database: migrate and deploy
+-- the new code together.
 -- BEFORE IT: close every Query Tool tab on that database in pgAdmin and stop the site; an open transaction there makes
 -- the 20 second lock timeout below stop the run. Nothing is changed when that happens: run it again.
 -- WHAT IT DOES NOT DO: it never deletes or changes a book, person, loan, fine, message, setting you already have, or a
@@ -36,6 +42,23 @@ SET client_min_messages = warning;
 -- of hanging: stop the site or wait a minute, then run it again. It is safe to repeat.
 SET lock_timeout = '20s';
 BEGIN;
+
+-- audit_log is now audit_logs: one table, no view on top of it. Done first, because the files re-run below use the new
+-- name. A database that already has the table audit_logs is left alone (DROP VIEW IF EXISTS would fail on a table, so the
+-- view is dropped only when audit_logs really is a view). The rename keeps the old names of the primary key, the
+-- identity sequence and the NOT NULL constraints; they get the names a fresh build gives them.
+DO $$
+DECLARE r record;
+BEGIN
+  IF (SELECT relkind FROM pg_class WHERE oid = to_regclass('lms.audit_logs')) = 'v' THEN
+    DROP VIEW lms.audit_logs;
+  END IF;
+  ALTER TABLE IF EXISTS lms.audit_log RENAME TO audit_logs;
+  ALTER SEQUENCE IF EXISTS lms.audit_log_audit_id_seq RENAME TO audit_logs_audit_id_seq;
+  FOR r IN SELECT conname FROM pg_constraint WHERE conrelid = to_regclass('lms.audit_logs') AND conname ~ '(^|_)audit_log(_|$)' LOOP
+    EXECUTE format('ALTER TABLE lms.audit_logs RENAME CONSTRAINT %I TO %I', r.conname, regexp_replace(r.conname, 'audit_log(_|$)', 'audit_logs\1'));
+  END LOOP;
+END $$;
 
 -- pgcrypto, in its own schema.
 CREATE SCHEMA IF NOT EXISTS extensions;
@@ -90,8 +113,20 @@ ON CONFLICT (setting_key) DO NOTHING;
 \ir 04c_6_fine_jaramel.sql
 \ir 04c_7_revoke_public.sql
 \ir 04d_security.sql
-\ir 04e_class_names.sql
 \ir 05_roles.sql
+
+-- Routines this version no longer has. They only passed the call on or had a second name, and nothing above refers to
+-- them any more (the files re-run above replaced borrow_book and return_book, and 04d_security.sql replaced the wrappers
+-- register_user, authenticate_user, generate_otp and verify_otp in place), so they can go. IF EXISTS: a second run finds nothing.
+DROP FUNCTION IF EXISTS lms.fn_issue_book_direct(int, int, int, int);
+DROP FUNCTION IF EXISTS lms.fn_issue_book_core(int, int, int, int, date);
+DROP FUNCTION IF EXISTS lms.fn_return_book(int, int, text, numeric);
+DROP FUNCTION IF EXISTS lms.fn_list_transactions(text, text, date, date, int, int, int, int);
+DROP PROCEDURE IF EXISTS lms.sp_mark_overdue();
+DROP FUNCTION IF EXISTS lms.fn_register_user(text, text, text, text, text, text, text, int, text, text, inet);
+DROP FUNCTION IF EXISTS lms.fn_authenticate_user(text, inet, text, text);
+DROP FUNCTION IF EXISTS lms.fn_generate_otp(text, int, inet);
+DROP FUNCTION IF EXISTS lms.fn_verify_otp(text, int, text, inet);
 
 COMMIT;
 

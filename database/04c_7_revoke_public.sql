@@ -18,7 +18,7 @@ BEGIN
                          'fn_list_categories', 'fn_create_student', 'fn_update_student', 'fn_list_students', 'fn_get_student',
                          'fn_list_courses', 'fn_create_teacher', 'fn_update_teacher', 'fn_list_teachers', 'fn_get_teacher',
                          'fn_list_departments', 'fn_create_staff', 'fn_update_staff', 'fn_update_my_profile', 'fn_list_staff',
-                         'fn_get_staff', 'fn_list_transactions', 'fn_get_transaction', 'fn_create_fine', 'fn_list_fines', 'fn_get_fine')
+                         'fn_get_staff', 'fn_get_transaction', 'fn_create_fine', 'fn_list_fines', 'fn_get_fine')
   LOOP
     EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC', r.sig);
   END LOOP;

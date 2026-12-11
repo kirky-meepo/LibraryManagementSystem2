@@ -166,7 +166,7 @@ log_line_prefix = '%m [%p] %q%u@%d '   # time, process, user@database
 
 These take effect after `psql -U postgres -c "SELECT pg_reload_conf();"`. The logs are written to `C:\Program Files\PostgreSQL\18\data\log\`.
 
-**Our own audit trail.** The `audit_log` table records every insert, update and delete on staff, student, teacher, book, book_request, transaction, fine and library_setting: who did it (staff, student, teacher or system, with the id), what changed (old and new values) and when. Password hashes are never stored, only `password_changed: true`. Admins read it on the Activity page.
+**Our own audit trail.** The `audit_logs` table records every insert, update and delete on staff, student, teacher, book, book_request, transaction, fine and library_setting: who did it (staff, student, teacher or system, with the id), what changed (old and new values) and when. Password hashes are never stored, only `password_changed: true`. Admins read it on the Activity page.
 
 Signing in and out, sign-ups and password changes are audited by the routines themselves (`login`, `logout`, `sign_up`, `password_changed`, `password_reset_by_staff`, `password_reset_requested`, `password_reset`). None of these rows holds a password, a hash or a token. `password_reset` has no audit trigger on purpose: it would copy the token hash.
 
@@ -184,7 +184,7 @@ Signing in and out, sign-ups and password changes are audited by the routines th
 
 ```sql
 SHOW log_connections; SHOW log_disconnections; SHOW log_statement;
-SELECT actor_type, actor_id, action, table_name, created_at FROM lms.audit_log ORDER BY audit_id DESC LIMIT 10;
+SELECT actor_type, actor_id, action, table_name, created_at FROM lms.audit_logs ORDER BY audit_id DESC LIMIT 10;
 ```
 
 ## Cross-cutting: patch management
@@ -212,16 +212,16 @@ Step 21 adds three things from the class document on database security, inside t
 
 | Feature | Where it lives | Switch | Default |
 | --- | --- | --- | --- |
-| Passwords with pgcrypto | `fn_register_user`, `fn_authenticate_user` (`database/04d_security.sql`) | `AUTH_PASSWORDS=db` in `.env` | `php`: PHP's `password_hash` and `password_verify` |
-| One-time sign-in code (OTP) | table `user_otps`, `fn_generate_otp`, `fn_verify_otp`, the page `/verify_otp.php` | `OTP_LOGIN=staff` or `all` in `.env` | `off` |
+| Passwords with pgcrypto | `register_user`, `authenticate_user` (`database/04d_security.sql`) | `AUTH_PASSWORDS=db` in `.env` | `php`: PHP's `password_hash` and `password_verify` |
+| One-time sign-in code (OTP) | table `user_otps`, `generate_otp`, `verify_otp`, the page `/verify_otp.php` | `OTP_LOGIN=staff` or `all` in `.env` | `off` |
 | Row level security (RLS) | policies on `book_request`, `transaction`, `fine` and `message` | the `rls` row of the table `security_switch`, plus `DB_SET_ACTOR=1` in `.env` | off |
 | Business-hours rule | restrictive policies on `transaction` and `fine`, and `fn_check_shift` in the routines | the `shift` row of `security_switch` | off |
 
-The two switches in `security_switch` are changed only with SQL, by the database administrator. `lms_app` has no access to that table, so a bug or a hacked page cannot turn the protection off. Every change is written to `audit_log`.
+The two switches in `security_switch` are changed only with SQL, by the database administrator. `lms_app` has no access to that table, so a bug or a hacked page cannot turn the protection off. Every change is written to `audit_logs`.
 
 ### Passwords with pgcrypto
 
-`fn_register_user` stores `crypt(password, gen_salt('bf', 12))` and `fn_authenticate_user` checks it with `crypt(typed, stored)`. pgcrypto is installed in its own schema, `extensions`, so rebuilding `lms` never removes it. The owner role `lms_owner` needs USAGE on that schema; `05_roles.sql` grants it.
+`register_user` stores `crypt(password, gen_salt('bf', 12))` and `authenticate_user` checks it with `crypt(typed, stored)`. pgcrypto is installed in its own schema, `extensions`, so rebuilding `lms` never removes it. The owner role `lms_owner` needs USAGE on that schema; `05_roles.sql` grants it.
 
 - **Old and new hashes mix.** pgcrypto writes `$2a$`, PHP writes `$2y$`. They are the same bcrypt, and the database reads a `$2y$` hash as `$2a$`. Tested both ways, including passwords with accents, Japanese and an emoji. An Argon2 hash cannot be checked inside the database, so such an account counts as a wrong password in `db` mode.
 - **The two routines never raise an error.** On a pooled connection (`DB_EMULATE_PREPARES=1`) PDO writes the typed password into the SQL text, and PostgreSQL logs that text when a statement fails. So both routines catch every error and return a status row (`ok`, `wrong`, `locked`, `inactive`, `error`; sign-up returns `ok`, `rule` or `error`). Nothing about a password reaches an error log.
@@ -235,13 +235,13 @@ With `OTP_LOGIN=staff` (librarians and admins) or `all`, a right password is not
 
 - The code comes from `gen_random_bytes` (never `random()`), and only a bcrypt hash of it is stored in `user_otps`.
 - A code works once, for 10 minutes, with 5 tries. A newer code cancels the older ones. At most 5 codes an hour per account.
-- `fn_verify_otp` never raises an error either, because the typed code is also a parameter.
+- `verify_otp` never raises an error either, because the typed code is also a parameter.
 - Audit rows `otp_sent`, `otp_verified` and `otp_failed` never hold a code or a hash.
 - On a developer's PC with `APP_ENV=dev` and the outbox mail driver, the page names the outbox file that holds the code, like Forgot your password does.
 
 ### Row level security (RLS)
 
-With the `rls` switch on, a student or teacher sees and writes only the rows that belong to them in `book_request`, `transaction`, `fine` (through its loan) and `message`. Staff and the system (the overdue and expiry procedures) see everything. Someone nobody knows sees nothing. The reporting role `lms_report` still reads everything through the views. The policies recognise it by role membership, so a login granted `lms_report` reads everything too.
+With the `rls` switch on, a student or teacher sees and writes only the rows that belong to them in `book_request`, `transaction`, `fine` (through its loan) and `message`. Staff and the system (the overdue and expiry routines) see everything. Someone nobody knows sees nothing. The reporting role `lms_report` still reads everything through the views. The policies recognise it by role membership, so a login granted `lms_report` reads everything too.
 
 Who is acting comes from the same two settings the audit trigger uses, `app.actor_type` and `app.actor_id`. PHP sets them in `db_tx()` for every write. For reads, `DB_SET_ACTOR=1` sets them once per request.
 
@@ -256,14 +256,14 @@ Three details make it work here:
 With the `shift` switch on, loans, returns and fines can only be recorded during the desk hours. Admins and the system are exempt, and members still read their own loans at night.
 
 - The hours are three settings, edited by an admin under Settings, "Desk hours": `shift_start` (HH:MM), `shift_end` (HH:MM, 24:00 allowed) and `shift_days` (1 = Monday to 7 = Sunday). They are separate from the free-text `library_hours`. A missing or malformed value falls back to 08:00 to 17:00, Monday to Friday. The clock is `Asia/Manila`.
-- `fn_issue_book`, `fn_issue_book_direct`, `fn_return_book`, `fn_pay_fine`, `fn_waive_fine` and `fn_create_fine` call `fn_check_shift` first and refuse with a clear sentence: "The desk is closed right now. ... An admin can still do it."
+- `fn_issue_book`, `borrow_book`, `return_book`, `fn_pay_fine`, `fn_waive_fine` and `fn_create_fine` call `fn_check_shift` first and refuse with a clear sentence: "The desk is closed right now. ... An admin can still do it."
 - If a routine ever forgot that call, RESTRICTIVE policies on `transaction` and `fine` refuse the row anyway (the page shows "row-level security refused this change").
 
 ### What this does and does not protect
 
 - **RLS protects against a page that forgets its WHERE**, so a member cannot be shown another member's request, loan, fine or message. It does **not** protect against someone who holds the `lms_app` password: that role can set `app.actor_type` itself, because any login can set a custom setting. Real per-person isolation would need a database login for every person. The switch table is out of reach of `lms_app`, so at least the protection cannot be switched off from the site.
 - **OTP protects against a stolen or guessed password.** It does not help against a stolen session cookie or against someone with the `lms_app` password, who could ask for codes directly.
-- **pgAdmin with nobody acting.** With RLS on and no `app.actor_type` set, the routines that take a staff id (`borrow_book`, `return_book`, `fn_issue_book`, `fn_issue_book_direct`, `fn_return_book`, `fn_create_fine`, `fn_pay_fine`, `fn_waive_fine` and the three deletes) act as that staff member for the call and put the settings back, so they work and the audit rows name the staff member. The read routines (`view_transactions`, `fn_list_fines`, `fn_get_*`) take no staff id and correctly show nothing: set `app.actor_type` and `app.actor_id` first, in the same transaction or statement (pgAdmin autocommits).
+- **pgAdmin with nobody acting.** With RLS on and no `app.actor_type` set, the routines that take a staff id (`fn_issue_book`, `borrow_book`, `return_book`, `fn_create_fine`, `fn_pay_fine`, `fn_waive_fine` and the three deletes) act as that staff member for the call and put the settings back, so they work and the audit rows name the staff member. The read routines (`view_transactions`, `fn_list_fines`, `fn_get_*`) take no staff id and correctly show nothing: set `app.actor_type` and `app.actor_id` first, in the same transaction or statement (pgAdmin autocommits).
 - **A superuser always skips RLS.** That is why `tests.sql` (which runs as a superuser) switches to `lms_app`, `lms_owner` and `lms_report` for checks 30 to 33. Backups with `pg_dump` and restores as a superuser are not affected.
 - **pgcrypto is not the same as encryption at rest.** It makes the stored password hashes strong; it does not hide the rest of the data from someone who reads the disk.
 
@@ -307,6 +307,6 @@ UPDATE lms.security_switch SET is_on = false WHERE switch_name IN ('rls', 'shift
 | Authentication | SCRAM-SHA-256 rules, but the superuser password was a temporary value | SCRAM-SHA-256 everywhere, no `trust`, private superuser password, app password only in `.env`, sign-in lockout on the site |
 | Authorization | Everything owned by `postgres`; PUBLIC can run functions by default | `lms_owner` owns everything, `lms_app` gets the minimum, `lms_report` reads views only, PUBLIC revoked |
 | Attack surface | The site could have used the superuser | Site uses `lms_app` (not a superuser); only `plpgsql`; only needed login roles; secrets outside `public/` |
-| Host files and logging | No connection or DDL logging | Data directory limited to the service account; connections, disconnections and DDL logged; `audit_log` records every change with its actor |
+| Host files and logging | No connection or DDL logging | Data directory limited to the service account; connections, disconnections and DDL logged; `audit_logs` records every change with its actor |
 | Extra security (optional) | Passwords hashed only by PHP; every signed-in member could be shown any row a page forgot to filter | pgcrypto, one-time codes, row level security and a business-hours rule, all switched off by default and tested (checks 28 to 33) |
 | Patch management | No routine | Version check, backup, minor update, tests, once a month |

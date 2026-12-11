@@ -1,7 +1,7 @@
 -- 04b_auth.sql: signing in, signing up, signing out and passwords, inside the database (docs/SPEC.md, AUTH ROUTINES).
 -- PHP keeps password_hash(), password_verify() and password_needs_rehash(): only hashes ever reach these routines.
 -- Every routine is SECURITY DEFINER, owned by lms_owner (05_roles.sql), with a fixed search_path, and PUBLIC
--- cannot run it. Each one writes its own audit_log row (login, logout, sign_up, password_changed,
+-- cannot run it. Each one writes its own audit_logs row (login, logout, sign_up, password_changed,
 -- password_reset_by_staff, password_reset_requested, password_reset). No detail ever holds a password,
 -- a hash or a reset token.
 \set ON_ERROR_STOP on
@@ -152,7 +152,7 @@ BEGIN
   INSERT INTO login_attempt (email, user_type, success, ip) VALUES (v_email, p_kind, coalesce(p_success, false), p_ip);
 
   IF coalesce(p_success, false) THEN
-    INSERT INTO audit_log (actor_type, actor_id, action, table_name, record_id, detail)
+    INSERT INTO audit_logs (actor_type, actor_id, action, table_name, record_id, detail)
     VALUES (p_user_type, p_user_id, 'login', p_user_type, p_user_id::text, jsonb_build_object('ip', host(p_ip)));
     INSERT INTO account_presence AS ap (user_type, user_id, signed_in, last_seen) VALUES (p_user_type, p_user_id, true, now())
     ON CONFLICT (user_type, user_id) DO UPDATE SET signed_in = true, last_seen = excluded.last_seen;
@@ -166,7 +166,7 @@ BEGIN
   IF p_user_type IS NULL OR p_user_type NOT IN ('staff', 'student', 'teacher') OR p_user_id IS NULL THEN
     PERFORM fn_rule('Unknown account.', 'LM004');
   END IF;
-  INSERT INTO audit_log (actor_type, actor_id, action, table_name, record_id, detail)
+  INSERT INTO audit_logs (actor_type, actor_id, action, table_name, record_id, detail)
   VALUES (p_user_type, p_user_id, 'logout', p_user_type, p_user_id::text, '{}'::jsonb);
   INSERT INTO account_presence AS ap (user_type, user_id, signed_in, last_seen) VALUES (p_user_type, p_user_id, false, now())
   ON CONFLICT (user_type, user_id) DO UPDATE SET signed_in = false, last_seen = excluded.last_seen;
@@ -196,7 +196,7 @@ BEGIN
     PERFORM fn_rule('You can only change your own password here.', 'LM004');
   END IF;
   PERFORM fn_auth_store_hash(p_user_type, p_user_id, p_new_hash, coalesce(p_must_change, false));
-  INSERT INTO audit_log (actor_type, actor_id, action, table_name, record_id, detail)
+  INSERT INTO audit_logs (actor_type, actor_id, action, table_name, record_id, detail)
   VALUES (p_user_type, p_user_id, 'password_changed', p_user_type, p_user_id::text, '{}'::jsonb);
 END $$;
 
@@ -213,7 +213,7 @@ BEGIN
     PERFORM fn_rule('To change your own password, use Profile.');
   END IF;
   PERFORM fn_auth_store_hash(p_user_type, p_user_id, p_temp_hash, true);
-  INSERT INTO audit_log (actor_type, actor_id, action, table_name, record_id, detail)
+  INSERT INTO audit_logs (actor_type, actor_id, action, table_name, record_id, detail)
   VALUES ('staff', p_staff_id, 'password_reset_by_staff', p_user_type, p_user_id::text, '{}'::jsonb);
 END $$;
 
@@ -221,10 +221,11 @@ END $$;
 -- One email, one account, across staff, students and teachers
 -- ---------------------------------------------------------------------------
 -- Staff and members sign in on different tabs, but Forgot your password and one-time codes look an address up in all three
--- tables, so an address must belong to one account only. 01_schema.sql made this function for students and teachers; it
--- is replaced here (04b_auth.sql is re-run by migrate_security.sql, 01_schema.sql is not) so it also looks at staff, and
--- the matching trigger on staff is added. Same message style, code LM001, case-insensitive. An edit that leaves the email
--- as it is (a name, a phone number) is not looked at again, so an address that was shared before this rule stays editable.
+-- tables, so an address must belong to one account only: a new or changed email may not already belong to an account in
+-- one of the other tables. This is the only definition of the function; it lives here, not in 01_schema.sql, because
+-- migrate_security.sql re-runs this file and not 01_schema.sql. Same message style, code LM001, case-insensitive. An edit that
+-- leaves the email as it is (a name, a phone number) is not looked at again, so an address that was shared before this rule
+-- stays editable. The three triggers are made below (DROP IF EXISTS first, so a re-run or an upgrade replaces them).
 CREATE OR REPLACE FUNCTION fn_member_email_unique() RETURNS trigger
 LANGUAGE plpgsql AS $$
 DECLARE
@@ -250,6 +251,12 @@ BEGIN
   RETURN NEW;
 END $$;
 
+DROP TRIGGER IF EXISTS trg_student_member_email ON student;
+CREATE TRIGGER trg_student_member_email BEFORE INSERT OR UPDATE OF email ON student
+  FOR EACH ROW EXECUTE FUNCTION fn_member_email_unique();
+DROP TRIGGER IF EXISTS trg_teacher_member_email ON teacher;
+CREATE TRIGGER trg_teacher_member_email BEFORE INSERT OR UPDATE OF email ON teacher
+  FOR EACH ROW EXECUTE FUNCTION fn_member_email_unique();
 DROP TRIGGER IF EXISTS trg_staff_member_email ON staff;
 CREATE TRIGGER trg_staff_member_email BEFORE INSERT OR UPDATE OF email ON staff
   FOR EACH ROW EXECUTE FUNCTION fn_member_email_unique();
@@ -290,7 +297,7 @@ BEGIN
 
   IF p_ip IS NOT NULL THEN
     SELECT count(*) INTO v_recent
-      FROM audit_log a
+      FROM audit_logs a
      WHERE a.action = 'sign_up' AND a.detail ->> 'ip' = host(p_ip) AND a.created_at > now() - interval '1 hour';
     IF v_recent >= c_per_ip_hour THEN
       PERFORM fn_rule('Too many accounts were made from this network in the last hour. Try again later.');
@@ -321,7 +328,7 @@ BEGIN
   END IF;
 
   -- The new member is the actor, unless a staff member made the account for them (for example the demo seed).
-  INSERT INTO audit_log (actor_type, actor_id, action, table_name, record_id, detail)
+  INSERT INTO audit_logs (actor_type, actor_id, action, table_name, record_id, detail)
   VALUES (CASE WHEN v_by_staff IS NOT NULL THEN 'staff' ELSE p_user_type END, coalesce(v_by_staff, v_id),
           'sign_up', p_user_type, v_id::text, jsonb_build_object('ip', host(p_ip)));
   RETURN v_id;
@@ -384,7 +391,7 @@ BEGIN
           CASE WHEN v_type = 'staff' THEN v_id END, p_token_hash, now() + make_interval(mins => c_minutes), p_ip);
 
   -- Whoever asked is not signed in, so the system is the actor; the account is the record.
-  INSERT INTO audit_log (actor_type, actor_id, action, table_name, record_id, detail)
+  INSERT INTO audit_logs (actor_type, actor_id, action, table_name, record_id, detail)
   VALUES ('system', NULL, 'password_reset_requested', v_type, v_id::text, jsonb_build_object('ip', host(p_ip)));
 
   user_type := v_type;
@@ -437,7 +444,7 @@ BEGIN
      AND ((v_type = 'student' AND r.student_id = v_id) OR (v_type = 'teacher' AND r.teacher_id = v_id)
           OR (v_type = 'staff' AND r.staff_id = v_id));
 
-  INSERT INTO audit_log (actor_type, actor_id, action, table_name, record_id, detail)
+  INSERT INTO audit_logs (actor_type, actor_id, action, table_name, record_id, detail)
   VALUES (v_type, v_id, 'password_reset', v_type, v_id::text, '{}'::jsonb);
 
   user_type := v_type;

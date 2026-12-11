@@ -1,5 +1,5 @@
 -- 04c_6_fine_jaramel.sql: FINE, owned by Danriel Jaramel (PC318 Group 7). Table: fine.
---   Create  fn_create_fine     Fines, Add fine (staff)    public/librarian/fines.php:29   (overdue and lost fines still come from fn_return_book)
+--   Create  fn_create_fine     Fines, Add fine (staff)    public/librarian/fines.php:29   (overdue and lost fines still come from return_book)
 --   Read    fn_list_fines      Fines                      public/librarian/fines.php:81
 --                              My Borrowed Books          public/member/borrowed.php:15
 --           fn_get_fine        one fine                   public/librarian/fines.php:16
@@ -12,13 +12,13 @@
 -- How it runs: reset.ps1 loads every database/0*.sql in file-name order (this one after 04b_auth.sql, before 04d_security.sql).
 -- In pgAdmin, connected to the built database, the whole file can be run again: it only uses CREATE OR REPLACE.
 -- Path of every call: page (button) -> PHP file -> one prepared statement inside tx() (src/auth.php, db_tx() in src/db.php sets
--- app.actor_type and app.actor_id) -> the routine below -> the table and a row in audit_log. Line numbers are from this build.
+-- app.actor_type and app.actor_id) -> the routine below -> the table and a row in audit_logs. Line numbers are from this build.
 
 SET search_path = lms, public;
 SET client_min_messages = warning;
 
 -- Fines, Add fine: a fine the desk adds by hand (for example damage found later). A damaged fine can be added any time.
--- An overdue or lost fine only once the loan is back, because fn_return_book makes it then; at most one of each per loan.
+-- An overdue or lost fine only once the loan is back, because return_book makes it then; at most one of each per loan.
 CREATE OR REPLACE FUNCTION fn_create_fine(p_transaction_id int, p_fine_type text, p_amount numeric, p_staff_id int)
 RETURNS int LANGUAGE plpgsql SECURITY DEFINER SET search_path = lms, pg_temp AS $$
 DECLARE

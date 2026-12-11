@@ -31,7 +31,7 @@ $actors = q_all(
               WHEN 'system' THEN 'The system'
               ELSE (SELECT d.full_name FROM v_user_directory d WHERE d.user_type = a.actor_type AND d.user_id = a.actor_id)
             END AS name
-       FROM audit_log a
+       FROM audit_logs a
       ORDER BY a.actor_type, name"
 );
 

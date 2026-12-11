@@ -2,7 +2,7 @@
 declare(strict_types=1);
 
 /*
- * Mark a loan returned (good or damaged) or lost. fn_return_book works out every fine: days late times the
+ * Mark a loan returned (good or damaged) or lost. return_book works out every fine: days late times the
  * daily fine, the damage amount, or the replacement cost for a lost copy. This page only reports what it created.
  */
 require __DIR__ . '/../../src/bootstrap.php';

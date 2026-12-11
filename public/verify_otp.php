@@ -3,8 +3,8 @@ declare(strict_types=1);
 
 /*
  * Second step of sign-in (OTP_LOGIN in .env): type the 6-digit code that was emailed after the password was right.
- * Nobody is signed in until fn_verify_otp says ok: the session holds only "otp_pending" (who, and where to go next),
- * never a password or a code. A code works once, for 10 minutes, with 5 tries (fn_verify_otp, 04d_security.sql).
+ * Nobody is signed in until verify_otp says ok: the session holds only "otp_pending" (who, and where to go next),
+ * never a password or a code. A code works once, for 10 minutes, with 5 tries (verify_otp, 04d_security.sql).
  */
 require __DIR__ . '/../src/bootstrap.php';
 require_once APP_SRC . '/mail.php';
@@ -41,8 +41,8 @@ if (is_post()) {
             $error = $problem;
         }
     } else {
-        // fn_verify_otp never raises an error, so the typed code cannot end up in an error log.
-        $r = q_row('SELECT * FROM fn_verify_otp(:t, :id, :c, CAST(:ip AS inet))', [
+        // verify_otp never raises an error, so the typed code cannot end up in an error log.
+        $r = q_row('SELECT * FROM verify_otp(:t, :id, :c, CAST(:ip AS inet))', [
             ':t' => (string) $pending['type'], ':id' => (int) $pending['id'],
             ':c' => mb_substr(preg_replace('/\s+/', '', post('code')), 0, 12), ':ip' => client_ip(),
         ]);
@@ -66,7 +66,7 @@ if (is_post()) {
                 flash('error', 'That code ran out or was replaced. Sign in again to get a new code.');
                 redirect($back);
             default:
-                log_line('sign-in code: fn_verify_otp failed, SQLSTATE ' . ($r['error_code'] ?? 'unknown'));
+                log_line('sign-in code: verify_otp failed, SQLSTATE ' . ($r['error_code'] ?? 'unknown'));
                 $error = 'We could not check the code just now. Please try again.';
         }
     }

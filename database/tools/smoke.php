@@ -276,8 +276,8 @@ check('a title with no copy on the shelf can be requested and waits', str_contai
 
 $r = $s->post('/member/home.php', '/logout.php', []);
 $audit = q_row("SELECT count(*) FILTER (WHERE action = 'login') AS logins, count(*) FILTER (WHERE action = 'logout') AS logouts
-                  FROM audit_log WHERE actor_type = 'student' AND actor_id = :id", [':id' => $studentId]);
-check('sign out, and audit_log has the login and logout rows', redirected_to($r, '/login.php') && (int) $audit['logins'] >= 1 && (int) $audit['logouts'] >= 1,
+                  FROM audit_logs WHERE actor_type = 'student' AND actor_id = :id", [':id' => $studentId]);
+check('sign out, and audit_logs has the login and logout rows', redirected_to($r, '/login.php') && (int) $audit['logins'] >= 1 && (int) $audit['logouts'] >= 1,
     "login {$audit['logins']}, logout {$audit['logouts']}");
 
 // ---------------------------------------------------------------------------
@@ -295,7 +295,7 @@ $noCopy = $m->api('/librarian/requests.php', '/api/request_decide.php', ['action
     'pickup_date' => $day, 'pickup_time' => '09:00', 'subject' => 'Ready', 'body' => 'Ready for pickup.']);
 $r = $m->post('/librarian/issue.php', '/librarian/issue.php', ['action' => 'issue_request', 'request_id' => (string) $requestId, 'back' => '/librarian/issue.php']);
 $issued = flash_text($m->follow($r)['body']);
-$loanId = (int) q_val("SELECT transaction_id FROM fn_list_transactions('active', NULL, NULL, NULL, :s, NULL, 5, 0) WHERE book_id = :b",
+$loanId = (int) q_val("SELECT transaction_id FROM view_transactions('active', NULL, NULL, NULL, :s, NULL, 5, 0) WHERE book_id = :b",
     [':s' => $studentId, ':b' => $campbell]);
 $return = $m->api('/librarian/issued.php', '/api/loan_return.php', ['transaction_id' => (string) $loanId, 'condition' => 'good']);
 check('the admin approves the request, issues the book and returns it',
@@ -308,7 +308,7 @@ check('a waiting request cannot be approved while no copy is free', ($noCopy['js
 $brock = (int) q_val("SELECT book_id FROM fn_list_books('Brock Biology of Microorganisms', NULL, false, false, 1, 0)");
 $m->post('/librarian/issue.php', '/librarian/issue.php', ['action' => 'issue_direct', 'borrower' => "student:$student2", 'book_id' => (string) $brock,
     'back' => '/librarian/issue.php']);
-$lostLoan = (int) q_val("SELECT transaction_id FROM fn_list_transactions('active', NULL, NULL, NULL, :s, NULL, 5, 0) WHERE book_id = :b",
+$lostLoan = (int) q_val("SELECT transaction_id FROM view_transactions('active', NULL, NULL, NULL, :s, NULL, 5, 0) WHERE book_id = :b",
     [':s' => $student2, ':b' => $brock]);
 $lost = $m->api('/librarian/issued.php', '/api/loan_return.php', ['transaction_id' => (string) $lostLoan, 'condition' => 'lost']);
 $s->signIn('member', $email, $password);
@@ -408,8 +408,8 @@ if ($withOtp) {
     $audit = q_row("SELECT count(*) FILTER (WHERE action = 'otp_sent') AS sent, count(*) FILTER (WHERE action = 'otp_verified') AS ok,
                            count(*) FILTER (WHERE action = 'otp_failed') AS bad,
                            bool_or(detail::text ~ '[0-9]{6}\"|\\$2') AS leak
-                      FROM audit_log WHERE action LIKE 'otp\\_%' AND actor_type = 'student'");
-    check('OTP: audit_log has otp_sent, otp_failed and otp_verified, with no code in any row',
+                      FROM audit_logs WHERE action LIKE 'otp\\_%' AND actor_type = 'student'");
+    check('OTP: audit_logs has otp_sent, otp_failed and otp_verified, with no code in any row',
         (int) $audit['sent'] >= 1 && (int) $audit['ok'] >= 1 && (int) $audit['bad'] >= 1 && !$audit['leak']);
 
     $o2 = new Browser($otpBase);

@@ -1,4 +1,4 @@
--- 04_audit.sql: the audit trail. Every insert, update and delete on the eight main tables writes one audit_log row.
+-- 04_audit.sql: the audit trail. Every insert, update and delete on the eight main tables writes one audit_logs row.
 -- PHP sets app.actor_type and app.actor_id at the start of each database transaction (db_tx in src/db.php).
 -- Anything without an actor is logged as the system. password_hash values are never stored.
 \set ON_ERROR_STOP on
@@ -58,7 +58,7 @@ BEGIN
     END IF;
   END IF;
 
-  INSERT INTO audit_log (actor_type, actor_id, action, table_name, record_id, detail)
+  INSERT INTO audit_logs (actor_type, actor_id, action, table_name, record_id, detail)
   VALUES (v_type, v_id, lower(TG_OP), TG_TABLE_NAME, v_record, v_detail);
   RETURN NULL;
 END $$;

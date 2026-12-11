@@ -51,7 +51,7 @@ Run `powershell -ExecutionPolicy Bypass -File database\run_tests.ps1`. It rebuil
 - [x] **Every card goes somewhere real.** Total titles opens Manage Books, Copies on loan opens Issued Books, Awaiting pickup opens Requests (approved), Pending requests opens Requests (pending), Overdue opens Issued Books (overdue), Unpaid fines opens Fines.
 - [x] **Needs attention.** Lists Miguel Santos (Computer Networking, 6 days late, ₱60.00 so far), Andrea Cruz (4 days late), the two pickups due today and tomorrow, the two requests older than 2 days and Cosmos (no copy on the shelf, 1 pending request). Each line links to the record.
 - [x] **Recent activity** shows the latest 8 events in plain words, for example "Maria approved Ramon's request for The Pragmatic Programmer, 3 days ago".
-- [x] **Fresh numbers.** Loading the dashboard runs sp_mark_overdue() and sp_expire_reservations(); their changes are logged as the system, not as the librarian.
+- [x] **Fresh numbers.** Loading the dashboard runs mark_overdue_transactions() and sp_expire_reservations(); their changes are logged as the system, not as the librarian.
 
 ## Step 8: Manage Books and Add New Book (Nov 20, 2026)
 
@@ -104,7 +104,7 @@ Run in headless Edge, clicking through the pages.
 - [x] **Damaged needs an amount.** Choosing Damaged shows the amount field; saving it empty says "Enter the damage amount in pesos, for example 300 or 300.50."
 - [x] **Send reminder** (a loan due within 3 days) opens the message pop-up with the Due date reminder preset already filled in ("Hi Bea, “Discrete Mathematics and Its Applications” is due on Nov 22, 2026 ..."); Send overdue notice appears on overdue rows.
 - [x] **Fines.** Totals at the top (Unpaid, Collected, Waived) come from the database. Mark paid records the payment. Waive is admin only: a librarian does not see it and a forged waive is refused; an empty reason is refused; with a reason the fine becomes Waived and the reason is shown.
-- [x] **No page calculates a fine.** Overdue, damaged and lost amounts are created only by fn_return_book; the "fine so far" shown on loans comes from v_loan_detail.
+- [x] **No page calculates a fine.** Overdue, damaged and lost amounts are created only by return_book; the "fine so far" shown on loans comes from v_loan_detail.
 
 ## Step 12: Messages, Status and Reports, Export, Settings and Activity (Nov 21, 2026)
 
@@ -152,7 +152,7 @@ Database checks 15 to 19 in `database\run_tests.ps1`:
 - [x] 16. Five failed sign-ins lock the email (from any IP) for 15 minutes, but not the IP address (another email from the same IP still works; twenty failures lock an address, check 44); after 4 failures one try is left; the 6th try returns no account data at all. A "success" for an account that does not own the email is refused.
 - [x] 17. A reset link works once and for 30 minutes; using it kills the account's other open links; an expired link is refused; unknown and inactive emails get no row and no error; a 4th open link per account and a 6th link per IP per hour quietly give nothing.
 - [x] 18. fn_set_password changes only your own password; a librarian resets a student (must change at next sign-in) but not an admin; an admin resets a librarian but not themself; lms_app cannot read password_reset or call fn_auth_store_hash.
-- [x] 19. audit_log has login, logout, sign_up, password_changed, password_reset_by_staff, password_reset_requested and password_reset rows, none holds a hash or a token, and the trigger adds no second row.
+- [x] 19. audit_logs has login, logout, sign_up, password_changed, password_reset_by_staff, password_reset_requested and password_reset rows, none holds a hash or a token, and the trigger adds no second row.
 
 By hand (HTTP run against `php -S localhost:8000`, MAIL_DRIVER=outbox, APP_ENV=dev):
 
@@ -174,7 +174,7 @@ Database checks 20 to 24 in `database\run_tests.ps1`:
 - [x] 21. fn_create_fine refuses a missing loan (LM002), ₱0, an unknown kind and a 2nd overdue fine on one loan; a good fine is unpaid; fn_list_fines and fn_get_fine read it back. An overdue or lost fine needs the loan returned first.
 - [x] 22. A librarian cannot create staff; an admin can; new students, teachers and staff must change their temporary password; a duplicate email (any letter case) and a non-hash are refused; fn_update_staff checks the email; the lists and gets return the right rows.
 - [x] 23. lms_app cannot SELECT password_hash but can read the other columns, cannot UPDATE password_hash, cannot INSERT people or books or UPDATE books; the functions still work for it; no function but fn_login_lookup returns a password hash.
-- [x] 24. fn_list_transactions filters by active and past, by person and by date; fn_get_transaction shows the loan; fn_update_my_profile changes only your own details.
+- [x] 24. view_transactions filters by active and past, by person and by date; fn_get_transaction shows the loan; fn_update_my_profile changes only your own details.
 
 By hand (HTTP run against `php -S localhost:8000` as Admin, Maria, Ella and Diana):
 
@@ -213,7 +213,7 @@ By hand (HTTP run against `php -S localhost:8000` as Admin, Maria, Ella and Dian
 | Catalog category filter | PASS |
 | an available title can be requested | PASS |
 | a title with no copy on the shelf can be requested and waits | PASS |
-| sign out, and audit_log has the login and logout rows | PASS |
+| sign out, and audit_logs has the login and logout rows | PASS |
 | Maria signs in | PASS |
 | Maria approves the request, issues the book and returns it | PASS |
 | a waiting request cannot be approved while no copy is free | PASS |
@@ -258,11 +258,11 @@ Built and tested on a scratch copy. Everything is off by default.
 
 | Check | What it proves |
 | --- | --- |
-| 28 pgcrypto | `fn_register_user` and `fn_authenticate_user` hash with `$2a$12$`, accept a PHP `$2y$` hash, refuse duplicates, short passwords, staff and bad input with a status (never an error), lock after 5 tries, answer an inactive account, and `lms_app` cannot run `fn_pw_hash` |
+| 28 pgcrypto | `register_user` and `authenticate_user` hash with `$2a$12$`, accept a PHP `$2y$` hash, refuse duplicates, short passwords, staff and bad input with a status (never an error), lock after 5 tries, answer an inactive account, and `lms_app` cannot run `fn_pw_hash` |
 | 29 one-time codes | 6 digits, bcrypt hash, about 10 minutes, a newer code cancels the older, wrong tries count down, the 5th cancels the code, spaces are ignored, a used or expired code fails, 5 codes an hour, no code or hash in the audit rows, `lms_app` cannot read `user_otps` |
 | 30 RLS built in, off | the four tables have RLS enabled and forced, both switches are off, and the student, nobody-known, owner and report roles all still see everything |
 | 31 RLS on, reads | a student or teacher sees `1/1/1/1` (requests, loans, fines, messages) in the tables and in the views; staff and the system see `3/3/3/3`; nobody known and the table owner with no actor see `0/0/0/0`; the report role sees all |
-| 32 RLS on, writes | a student can still request a book for themselves; cancelling another student's request fails because it does not exist for them and it stays pending; the owner cannot insert for another member or with no actor; staff return and pay still work; `sp_mark_overdue` still works |
+| 32 RLS on, writes | a student can still request a book for themselves; cancelling another student's request fails because it does not exist for them and it stays pending; the owner cannot insert for another member or with no actor; staff return and pay still work; `mark_overdue_transactions` still works |
 | 33 business hours | with the rule off a librarian works; closed, a librarian cannot return, issue or fine; an admin and the system can; the policy alone also refuses a librarian; a member still reads their loans; open all day or switched off works; a malformed setting never raises |
 
 Checks 30 to 33 run as `lms_app`, `lms_owner` and `lms_report` (a superuser always skips RLS, so a check that stayed a superuser would prove nothing) and finish by rolling back, so no switch or setting is left changed.
@@ -271,22 +271,22 @@ Checks 30 to 33 run as `lms_app`, `lms_owner` and `lms_report` (a superuser alwa
 - [x] Old database, new site, as of the security work (Step 21): `main`'s SQL was built into a scratch database and that version of the branch's PHP ran against it: `smoke.php` 27 of 27 (also with `--session=db` and `DB_EMULATE_PREPARES=1`), and the Settings page opens and saves without the desk-hours rows. This no longer holds for the whole branch since Step 21b, by design: see the last bullet of Step 21b. The reverse holds: `main`'s own site test passes 27 of 27 on a migrated database.
 - [x] `database\migrate_security.sql` on a copy built from `main` (with test data): run twice, the second run changes nothing; row counts, every password hash, people, books, loans, fines, the old settings and the lms_app password are identical before and after (only 3 audit rows for the 3 new settings); the functions, owners, grants, tables, columns, constraints, indexes, triggers, policies, switches and the extension equal a fresh build; `tests.sql` 33 of 33 and `smoke.php --otp --rls` 39 of 39 on the migrated copy.
 - [x] The migration is all-or-nothing: with another session holding a lock on `book_request`, `migrate_security.sql` stops after 20 seconds with "lock timeout" and the database is exactly as before (15 tables, 87 routines, no policies, no pgcrypto); once the lock is gone it runs and gives 17 tables, 99 routines, 8 policies.
-- [x] Timing: a wrong password, an unknown email and a right password all take about 420 ms in `fn_authenticate_user` (cost 12), so the response time does not tell which emails exist.
+- [x] Timing: a wrong password, an unknown email and a right password all take about 420 ms in `authenticate_user` (cost 12), so the response time does not tell which emails exist.
 - [x] pgcrypto and PHP verify each other's hashes, including passwords with accents, Japanese characters and an emoji.
 
 ## Step 21b: the class-document routines (Nov 29, 2026)
 
-The routines named in the three class documents, in the member files `database/04c_*.sql` and in `database/04e_class_names.sql`. Built and tested on a scratch copy.
+The routines named in the three class documents, in the member files `database/04c_*.sql` and in `database/04d_security.sql`. Built and tested on a scratch copy.
 
 - [x] `database\run_tests.ps1`: **37 of 37**. Checks 1 to 33 are unchanged; 34 to 37 are new.
 - [x] `smoke.php`: 27 of 27 with the defaults and with `DB_EMULATE_PREPARES=1 --session=db`; 39 of 39 with `AUTH_PASSWORDS=db --otp --rls`. Issue Book, Mark returned and the overdue refresh now go through `borrow_book`, `return_book` and `mark_overdue_transactions`, and the loan lists through `view_transactions`.
 
 | Check | What it proves |
 | --- | --- |
-| 34 Doc 1 | `borrow_book` (INOUT id, one copy off the shelf, default and chosen due date, a past date and 181 days refused, a teacher through the last argument); `view_transactions` (any case of the status, search by borrower and title, same rows as `fn_list_transactions`, joined names); `return_book` (on time, late fine id back, the one-argument call by the signed-in staff member, refused with nobody known); `mark_overdue_transactions` (returns the number changed, audited as the system, a second call returns 0, `sp_mark_overdue` still works) |
+| 34 Doc 1 | `borrow_book` (INOUT id, one copy off the shelf, default and chosen due date, a past date and 181 days refused, a teacher through the last argument); `view_transactions` (any case of the status, search by borrower and title, joined names); `return_book` (on time, late fine id back, the one-argument call by the signed-in staff member, refused with nobody known); `mark_overdue_transactions` (returns the number changed, audited as the system, a second call returns 0) |
 | 35 Doc 1 | `delete_wrong_transaction`: a librarian is refused; an admin deletes a mistaken loan, the copy is back and the audit row names the admin; a returned loan, a loan with a fine, a lost loan and a missing loan are refused; a loan that came from a request cancels the request with a note; `lms_app` gets a permission error on it (and cannot delete a loan directly) while `lms_owner` can run it |
 | 36 Doc 3 | `fn_delete_book` and `fn_delete_fine`: admin only; a title with a loan or a request is refused; only an unpaid fine goes, a paid and a waived one stay; both deletes are audited as the admin |
-| 37 Doc 2 | `register_user`, `authenticate_user`, `generate_otp`, `verify_otp` answer like the `fn_` routines (pgcrypto hash, the same statuses, never raising); `audit_logs` shows the same rows as `audit_log` and `lms_app` cannot write to it |
+| 37 Doc 2 | `register_user`, `authenticate_user`, `generate_otp` and `verify_otp` are the real routines. `register_user` saves a new student with a bcrypt hash (starts `$2a$12$`) and refuses a second registration with the same email (`rule`); `authenticate_user` answers `ok` for the right password, `wrong` for a wrong one and `error` with code `LM001` for a bad kind; `generate_otp` gives a code, `verify_otp` accepts it once and answers `expired` the second time. `lms_app` may run all four and really signs in as `lms_app`. `audit_logs` is a table (not a view) with rows in it; `lms_app` can read it, but its UPDATE and its DELETE are refused |
 
 - [x] The Activity page words a deleted loan, fine and book in plain sentences (checked with a small PHP call).
 - [x] `main`'s site test on a database migrated with `migrate_security.sql`: 27 of 27. So the safe order for an existing database is: migrate first, then use the new code.
@@ -304,7 +304,7 @@ The routines named in the three class documents, in the member files `database/0
 - The Add fine form disables Overdue and Lost for a loan that is still out and shows why; the server refusal is unchanged.
 - Last five known defects (checks 47 to 51, `database\run_tests.ps1` 51 of 51):
   - Database-only deletes (check 47, and check 35 changed): `05_roles.sql` takes EXECUTE on `fn_delete_book`, `fn_delete_fine` and `delete_wrong_transaction` away from `lms_app` (no page calls them); `lms_app` gets a permission error, `fn_delete_user` still works for it, a superuser and `lms_owner` still run them with an admin id, and a librarian id is still refused by the routine.
-  - pgAdmin with nobody acting and row level security on (check 48): `fn_issue_book`, `fn_issue_book_direct`, `fn_return_book`, `fn_create_fine`, `fn_pay_fine` and `fn_waive_fine` now act as the staff member they are given (after `fn_check_staff`, only when nobody is acting) and put the settings back; the audit rows name that staff member, a student actor is still refused. The check switches both rules on and opens the desk all day (shift hours 00:00 to 24:00 on every day), so the librarian id is really checked against the desk hours. The read routines (`view_transactions`, `fn_list_fines`, `fn_get_*`) take no staff id and show nothing in that state: set `app.actor_type` and `app.actor_id` first.
+  - pgAdmin with nobody acting and row level security on (check 48): `fn_issue_book`, `borrow_book`, `return_book`, `fn_create_fine`, `fn_pay_fine` and `fn_waive_fine` now act as the staff member they are given (after `fn_check_staff`, only when nobody is acting) and put the settings back; the audit rows name that staff member, a student actor is still refused. The check switches both rules on and opens the desk all day (shift hours 00:00 to 24:00 on every day), so the librarian id is really checked against the desk hours. The read routines (`view_transactions`, `fn_list_fines`, `fn_get_*`) take no staff id and show nothing in that state: set `app.actor_type` and `app.actor_id` first.
   - One email, one account (check 49): a staff email cannot be used for a student or teacher and the other way round (insert and update, any letter case, code LM001), the student / teacher rule still holds, and an edit that leaves the email unchanged is never blocked. `database\04b_auth.sql` holds it, so `migrate_security.sql` delivers it to an existing database (addresses already shared stay as they are).
   - `fn_set_user_active` (check 50): locks the active admins in id order before the person's own row, like `fn_delete_user` and `fn_update_staff`. The deadlock itself needs two sessions and is not reproduced by `tests.sql`; the check proves the behaviour is unchanged (deactivate, reactivate, the only admin cannot deactivate herself) and that the ordered lock statement is in the routine.
   - `fn_check_shift` (check 51): the system actor passes with any staff id, as `fn_shift_ok` does; a librarian actor and nobody acting are still refused outside the desk hours.

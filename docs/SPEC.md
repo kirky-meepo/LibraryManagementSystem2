@@ -5,7 +5,7 @@ transaction is allowed as a table name in PostgreSQL (it is not a reserved word)
 Pattern 'one borrower': a row points to EXACTLY ONE of student_id / teacher_id, enforced with
 CHECK ((student_id IS NOT NULL)::int + (teacher_id IS NOT NULL)::int = 1).
 
-TABLES (15)
+TABLES (17)
 staff           staff_id PK; first_name; middle_name null; last_name; email unique; password_hash;
                 position CHECK in (librarian, admin); contact_number varchar(20); date_hired date;
                 is_active bool default true; must_change_password bool default false
@@ -49,7 +49,7 @@ library_setting setting_key text PK; setting_value text; description text
                 loan_days_student=14; loan_days_teacher=14; max_loans_student=5; max_loans_teacher=8;
                 fine_per_day=10.00; pickup_window_days=2; session_idle_minutes=30;
                 shift_start='08:00'; shift_end='17:00'; shift_days='1,2,3,4,5' (the desk-hours rule, 04d_security.sql)
-audit_log       audit_id PK; actor_type CHECK in (staff, student, teacher, system); actor_id int null; action text;
+audit_logs      audit_id PK; actor_type CHECK in (staff, student, teacher, system); actor_id int null; action text;
                 table_name text; record_id text; detail jsonb; created_at timestamptz default now()
 login_attempt   attempt_id PK; email; user_type; success bool; ip inet; attempted_at timestamptz default now()
                 Index on (email, ip, attempted_at). Written only by fn_record_login.
@@ -61,7 +61,7 @@ password_reset  reset_id bigint PK; student_id FK null; teacher_id FK null; staf
 user_otps       otp_id bigint PK; student_id FK null; teacher_id FK null; staff_id FK null (ON DELETE CASCADE);
                 code_hash text (bcrypt of the 6-digit code, never the code); created_at; expires_at (+10 minutes);
                 used_at null; tries int (0 to 5); ip inet null
-                Rules: exactly one owner; expires_at > created_at. No audit trigger; fn_generate_otp and fn_verify_otp write
+                Rules: exactly one owner; expires_at > created_at. No audit trigger; generate_otp and verify_otp write
                 their own audit rows. The app role cannot read it.
 security_switch switch_name text PK CHECK in (rls, shift); is_on bool default false; note text
                 The two switches of the extra security layer. Off after every build. Only the database administrator
@@ -79,7 +79,8 @@ A person or book with history is deactivated or archived, never deleted.
 
 # SPEC part 2: routines, views, roles
 ROUTINES (PL/pgSQL). Each runs in one transaction, locks the book row with SELECT ... FOR UPDATE before changing
-copies, and raises a readable error message when a rule is broken. Only these routines change copies_available.
+copies, and raises a readable error message when a rule is broken. Only these routines and the Doc 1 procedures
+(borrow_book, return_book, delete_wrong_transaction) change copies_available.
 fn_create_request(student_id, teacher_id, book_id) -> request_id
    Fails if: the person is inactive; has an unpaid fine; has an overdue loan; active loans + open requests >= their limit;
    already has an open request for this book; the book is archived; the book has no copies left at all
@@ -95,12 +96,6 @@ fn_reject_request(request_id, staff_id, reason, subject, body) -> message_id
 fn_issue_book(request_id, staff_id) -> transaction_id
    Only approved. No copy change (already reserved). due_date = today + loan days for that borrower type.
    The request becomes fulfilled.
-fn_issue_book_direct(student_id, teacher_id, book_id, staff_id) -> transaction_id
-   Walk-in. Same checks as fn_create_request. copies_available - 1.
-fn_return_book(transaction_id, staff_id, condition, damage_amount) -> fine_id or null
-   condition is good, damaged or lost. good and damaged: status returned, date_returned today, copies_available + 1.
-   lost: status lost, copies_total - 1, a lost fine of replacement_cost.
-   Late: one overdue fine of days_late * fine_per_day. damaged adds a damaged fine of damage_amount.
 fn_pay_fine(fine_id, staff_id)
 fn_waive_fine(fine_id, staff_id, reason)
 fn_set_copies_total(book_id, new_total, staff_id)
@@ -122,7 +117,6 @@ fn_send_message(staff_id, student_id, teacher_id, kind, subject, body) -> messag
 fn_render_template(template_id, request_id, transaction_id, pickup_date, pickup_time) -> (subject, body)
    Use request_id for approval and rejection templates, transaction_id for reminder and overdue templates.
    Replaces the placeholders listed under Message presets. Rendering lives only here so PHP and tests agree.
-sp_mark_overdue()        borrowed loans past due_date become overdue (it calls mark_overdue_transactions(), 04c_5_transaction_pugnaria.sql).
 sp_expire_reservations() approved requests past pickup_deadline become expired, copies_available + 1,
                          and a system message goes to the borrower.
 
@@ -159,16 +153,16 @@ fn_presence_touch(user_type, user_id)
 
 EXTRA SECURITY (04d_security.sql; docs/HARDENING.md, "Extra security"). All off by default.
 fn_pw_hash(password) -> bcrypt hash made by crypt(..., gen_salt('bf', 12)). Internal: the app role cannot run it.
-fn_authenticate_user(email, ip, kind, password) -> status, tries_left, lock_minutes, user_type, user_id, role,
+authenticate_user(email, ip, kind, password) -> status, tries_left, lock_minutes, user_type, user_id, role,
    display_name, must_change_password. status ok, wrong, locked, inactive or error; one row, never an error.
    Same lock-out as fn_login_lookup. A failed try is written to login_attempt; a success is not (PHP calls
    fn_record_login after the code step, when there is one). Reads $2y$ hashes as $2a$. crypt() always runs.
-fn_register_user(user_type, first, middle, last, email, password, course, year_level, department, contact, ip)
+register_user(user_type, first, middle, last, email, password, course, year_level, department, contact, ip)
    -> status, user_id, message. Hashes with pgcrypto, then fn_register_member. status ok, rule or error; never an error.
-fn_generate_otp(user_type, user_id, ip) -> status, code, to_email, to_name, valid_until.
+generate_otp(user_type, user_id, ip) -> status, code, to_email, to_name, valid_until.
    status ok, none (no active account), limit (5 codes an hour) or error. 6 digits from gen_random_bytes, stored as a
    bcrypt hash, 10 minutes; older codes of the account are cancelled. Audit 'otp_sent'.
-fn_verify_otp(user_type, user_id, code, ip) -> status, tries_left. status ok, wrong, locked (5 wrong tries; the code is
+verify_otp(user_type, user_id, code, ip) -> status, tries_left. status ok, wrong, locked (5 wrong tries; the code is
    cancelled), expired or error. Audit 'otp_verified' / 'otp_failed'. Never an error.
 fn_switch_on(name), fn_security_status() -> switch_name, is_on (read only; the Settings page shows it).
 fn_actor_type(), fn_actor_id(): the actor settings (app.actor_type, app.actor_id) that the audit trigger also reads.
@@ -178,8 +172,8 @@ fn_within_shift(): inside the desk hours now, Asia/Manila (library_setting shift
    a missing or malformed value falls back to 08:00-17:00, Monday to Friday).
 fn_shift_ok(): the rule is off, or the actor is the system or an active admin, or fn_within_shift().
 fn_check_shift(staff_id): raises LM004 "The desk is closed right now. ..." unless the rule is off, it is inside the desk hours, the actor is the system
-   or the staff member is an active admin; called after fn_check_staff by fn_issue_book, fn_issue_book_direct, fn_return_book, fn_pay_fine, fn_waive_fine, fn_create_fine.
-   With nobody acting (pgAdmin) those six, like borrow_book, return_book and the three deletes, act as the staff member they are given
+   or the staff member is an active admin; called after fn_check_staff by fn_issue_book, borrow_book, return_book, fn_pay_fine, fn_waive_fine, fn_create_fine.
+   With nobody acting (pgAdmin) those six, like the three deletes, act as the staff member they are given
    for the call (after fn_check_staff, only when no actor is set) and put app.actor_type / app.actor_id back, so the policies let them
    work and the audit rows name that staff member. The read routines (view_transactions, fn_list_fines, fn_get_*) take no staff id:
    with rls on and nobody acting they show nothing, so set app.actor_type and app.actor_id first.
@@ -189,31 +183,35 @@ POLICIES (FORCE ROW LEVEL SECURITY, so the table owner is subject to them too)
    transaction and fine: shift_insert and shift_update, RESTRICTIVE, writes only, fn_shift_ok().
    With the switches off every policy answers yes.
 
-CLASS DOCUMENT NAMES (04c_5_transaction_pugnaria.sql, 04c_2_book_surban.sql, 04c_6_fine_jaramel.sql, 04e_class_names.sql). Thin entry points over the routines above; each rule lives in one place.
+CLASS DOCUMENT NAMES (04c_5_transaction_pugnaria.sql, 04c_2_book_surban.sql, 04c_6_fine_jaramel.sql; Doc 2 is in 04d_security.sql). Each rule lives in one place.
    The document's parameters come first in the document's order; extras follow and have defaults. Statuses are stored in
    lower case; view_transactions accepts any case.
 Doc 1 Transaction
    borrow_book(student_id, book_id, staff_id, due_date DEFAULT NULL, INOUT transaction_id, teacher_id DEFAULT NULL)
-      PROCEDURE. Lends one copy: 'borrowed', copies_available - 1. Due date: the one given (not in the past, at most 180
-      days) or the Settings loan period. A teacher borrows with student_id NULL and teacher_id set. Calls fn_issue_book_core.
+      PROCEDURE. A walk-in loan, no request. Same checks as fn_create_request. Lends one copy: 'borrowed',
+      copies_available - 1. Due date: the one given (not in the past, at most 180 days) or the Settings loan period.
+      A teacher borrows with student_id NULL and teacher_id set.
    view_transactions(status, search, date_from, date_to, student_id, teacher_id, limit, offset)   FUNCTION
-      Reads v_loan_detail (transaction JOIN book JOIN staff, LEFT JOIN student, teacher). fn_list_transactions is its older name.
+      Reads v_loan_detail (transaction JOIN book JOIN staff, LEFT JOIN student, teacher).
    return_book(transaction_id, staff_id DEFAULT NULL, condition DEFAULT 'good', damage_amount DEFAULT NULL, INOUT fine_id)
-      PROCEDURE over fn_return_book. staff_id defaults to the signed-in staff member (app.actor_id).
+      PROCEDURE. staff_id defaults to the signed-in staff member (app.actor_id). condition is good, damaged or lost.
+      good and damaged: status returned, date_returned today, copies_available + 1. lost: status lost, copies_total - 1,
+      a lost fine of replacement_cost. Late: one overdue fine of days_late * fine_per_day. damaged adds a damaged fine
+      of damage_amount. fine_id is the first fine made, or null.
    mark_overdue_transactions() -> int   FUNCTION. 'borrowed' loans past due become 'overdue' (audited as the system);
-      returns how many. sp_mark_overdue() calls it.
+      returns how many.
    delete_wrong_transaction(transaction_id, staff_id DEFAULT NULL)   PROCEDURE. Admin only. Refused for a returned or lost
       loan and any loan with a fine. copies_available + 1; a 'fulfilled' request of it becomes 'cancelled' with a note; the
       delete is audited with the admin as the actor.
-Doc 3 delete operations (database only, admin only, only without history; lms_app has no EXECUTE on these three or on
-delete_wrong_transaction above: a superuser or lms_owner runs them, for example in pgAdmin)
+Doc 3 delete operations (admin only, only without history). The three database-only deletes are fn_delete_book and
+fn_delete_fine below and delete_wrong_transaction above: lms_app has no EXECUTE on them, a superuser or lms_owner runs
+them, for example in pgAdmin
    fn_delete_book(book_id, staff_id DEFAULT NULL)   refused if the title has any request or loan (archive it instead).
    fn_delete_fine(fine_id, staff_id DEFAULT NULL)   only an unpaid fine; paid and waived fines stay.
-   (fn_delete_user for staff, student and teacher already existed.)
-Doc 2 names (aliases of the 04d routines, same columns and answers, never raising)
-   register_user = fn_register_user, authenticate_user = fn_authenticate_user, generate_otp = fn_generate_otp,
-   verify_otp = fn_verify_otp. audit_logs is a view over audit_log: one trail, one trigger (fn_audit, which reads
-   app.actor_type and app.actor_id), nothing written twice.
+   (fn_delete_user for staff, student and teacher already existed; Manage Users calls it, so lms_app keeps EXECUTE on it.)
+Doc 2 Database Security (04d_security.sql, described above under EXTRA SECURITY)
+   register_user, authenticate_user, generate_otp and verify_otp, never raising. audit_logs is the audit trail: one table,
+   one trigger function (fn_audit, which reads app.actor_type and app.actor_id), nothing written twice.
 fn_acting_staff(staff_id): the staff id given, else the signed-in staff member, else LM004.
 
 fn_session_read(id) -> data or NULL; fn_session_write(id, data) (insert or replace); fn_session_destroy(id);
@@ -236,8 +234,8 @@ Staff        fn_create_staff(first, middle, last, email, password_hash, position
              fn_list_staff(search, active, limit, offset); fn_get_staff(id)
 Own details  fn_update_my_profile(user_type, user_id, first, middle, last, contact, email) - the actor must be that
              account; staff emails are changed by an admin.
-Transaction  create = fn_issue_book, fn_issue_book_direct (both end in fn_issue_book_core(..., due_date), 02) and the
-             procedure borrow_book (04c_5). view_transactions(status, search, date_from, date_to,
+Transaction  create = fn_issue_book (an approved request, 02) and the procedure borrow_book (a walk-in loan, 04c_5).
+             view_transactions(status, search, date_from, date_to,
              student_id, teacher_id, limit, offset) - status borrowed, overdue, returned, lost (as displayed), active,
              past or all; fn_get_transaction(id)
 Fine         fn_create_fine(transaction_id, fine_type, amount, staff_id) -> fine_id: the loan exists, the kind is

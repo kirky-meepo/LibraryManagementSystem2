@@ -4,7 +4,7 @@
 -- Run it with:   powershell -ExecutionPolicy Bypass -File database\run_tests.ps1
 --          or:   bash database/run_tests.sh
 -- Both rebuild the scratch database lms2_test from the numbered SQL files, then run this file there.
--- Afterwards, SELECT * FROM lms.audit_log in lms2_test shows who did what during the tests.
+-- Afterwards, SELECT * FROM lms.audit_logs in lms2_test shows who did what during the tests.
 \set ON_ERROR_STOP on
 SET client_min_messages = warning;
 SET search_path = lms, public;
@@ -22,7 +22,7 @@ END $$;
 -- ---------------------------------------------------------------------------
 CREATE TEMP TABLE t_result (n int PRIMARY KEY, name text NOT NULL, pass boolean NOT NULL, detail text);
 CREATE TEMP TABLE t_ctx (key text PRIMARY KEY, id int NOT NULL);
-CREATE TEMP TABLE t_meta AS SELECT (SELECT coalesce(max(audit_id), 0) FROM lms.audit_log) AS audit_from;
+CREATE TEMP TABLE t_meta AS SELECT (SELECT coalesce(max(audit_id), 0) FROM lms.audit_logs) AS audit_from;
 
 -- Act as someone: the same two settings PHP's db_tx() sets.
 CREATE FUNCTION pg_temp.act(p_type text, p_id int) RETURNS void LANGUAGE plpgsql AS $$
@@ -38,6 +38,22 @@ CREATE FUNCTION pg_temp.record(p_n int, p_name text, p_pass boolean, p_detail te
 BEGIN
   INSERT INTO t_result VALUES (p_n, p_name, coalesce(p_pass, false), p_detail)
   ON CONFLICT (n) DO UPDATE SET pass = excluded.pass, detail = excluded.detail;
+END $$;
+
+-- Walk-in loan and return through the two procedures the site calls (borrow_book, return_book): each hands back the new
+-- id, as the routines they replaced did. The due date is the default one.
+CREATE FUNCTION pg_temp.issue(p_student int, p_teacher int, p_book int, p_staff int) RETURNS int LANGUAGE plpgsql AS $$
+DECLARE v int;
+BEGIN
+  CALL lms.borrow_book(p_student, p_book, p_staff, NULL, v, p_teacher);
+  RETURN v;
+END $$;
+
+CREATE FUNCTION pg_temp.give_back(p_transaction int, p_staff int, p_condition text, p_damage numeric DEFAULT NULL) RETURNS int LANGUAGE plpgsql AS $$
+DECLARE v int;
+BEGIN
+  CALL lms.return_book(p_transaction, p_staff, p_condition, p_damage, v);
+  RETURN v;
 END $$;
 
 CREATE FUNCTION pg_temp.new_student(p_key text) RETURNS int LANGUAGE plpgsql AS $$
@@ -185,7 +201,7 @@ BEGIN
   v_b1 := pg_temp.new_book('t5a', 2, 500);
   v_b2 := pg_temp.new_book('t5b', 2, 500);
   PERFORM pg_temp.act('staff', v_lib);
-  v_t := fn_issue_book_direct(v_s, NULL, v_b1, v_lib);
+  v_t := pg_temp.issue(v_s, NULL, v_b1, v_lib);
   -- Test setup: pretend the loan started 17 days ago and was due 3 days ago.
   UPDATE transaction SET date_borrowed = current_date - 17, due_date = current_date - 3 WHERE transaction_id = v_t;
 
@@ -196,7 +212,7 @@ BEGIN
   END;
 
   PERFORM pg_temp.act('staff', v_lib);
-  PERFORM fn_return_book(v_t, v_lib, 'good', NULL);  -- returned late, so an overdue fine is created
+  PERFORM pg_temp.give_back(v_t, v_lib, 'good', NULL);  -- returned late, so an overdue fine is created
 
   PERFORM pg_temp.act('student', v_s);
   BEGIN
@@ -260,14 +276,14 @@ BEGIN
   v_bb := pg_temp.new_book('t7b', 3, 1250.50);
   PERFORM pg_temp.act('staff', v_lib);
 
-  v_t1 := fn_issue_book_direct(v_sa, NULL, v_ba, v_lib);
+  v_t1 := pg_temp.issue(v_sa, NULL, v_ba, v_lib);
   UPDATE transaction SET date_borrowed = current_date - 18, due_date = current_date - 4 WHERE transaction_id = v_t1;
-  PERFORM fn_return_book(v_t1, v_lib, 'good', NULL);
+  PERFORM pg_temp.give_back(v_t1, v_lib, 'good', NULL);
   SELECT amount INTO v_fine FROM fine WHERE transaction_id = v_t1 AND fine_type = 'overdue';
   v_want := 4 * fn_setting_num('fine_per_day', 10);
 
-  v_t2 := fn_issue_book_direct(v_sb, NULL, v_bb, v_lib);
-  PERFORM fn_return_book(v_t2, v_lib, 'lost', NULL);
+  v_t2 := pg_temp.issue(v_sb, NULL, v_bb, v_lib);
+  PERFORM pg_temp.give_back(v_t2, v_lib, 'lost', NULL);
   SELECT copies_total, copies_available INTO v_total, v_avail FROM book WHERE book_id = v_bb;
   SELECT amount INTO v_lost FROM fine WHERE transaction_id = v_t2 AND fine_type = 'lost';
   SELECT status INTO v_status FROM transaction WHERE transaction_id = v_t2;
@@ -345,7 +361,7 @@ EXCEPTION WHEN others THEN
 END $$;
 
 -- ---------------------------------------------------------------------------
--- 10. every change above leaves an audit_log row with the right actor
+-- 10. every change above leaves an audit_logs row with the right actor
 -- ---------------------------------------------------------------------------
 DO $$
 DECLARE
@@ -357,33 +373,33 @@ BEGIN
   -- A password change is logged without the hash.
   PERFORM pg_temp.act('staff', v_lib);
   UPDATE student SET password_hash = '$2y$10$abcdefghijklmnopqrstuv' WHERE student_id = pg_temp.id('t2');
-  SELECT detail INTO v_pw_detail FROM audit_log
+  SELECT detail INTO v_pw_detail FROM audit_logs
    WHERE audit_id > v_from AND table_name = 'student' AND record_id = pg_temp.id('t2')::text AND action = 'update'
    ORDER BY audit_id DESC LIMIT 1;
 
-  SELECT count(*) INTO v_approved FROM audit_log
+  SELECT count(*) INTO v_approved FROM audit_logs
    WHERE audit_id > v_from AND table_name = 'book_request' AND actor_type = 'staff' AND actor_id = v_lib
      AND detail -> 'status' ->> 'new' = 'approved';
   SELECT count(*), count(*) FILTER (WHERE actor_id IS DISTINCT FROM (detail ->> 'student_id')::int)
-    INTO v_member_inserts, v_member_wrong FROM audit_log
+    INTO v_member_inserts, v_member_wrong FROM audit_logs
    WHERE audit_id > v_from AND table_name = 'book_request' AND action = 'insert' AND actor_type = 'student';
-  SELECT count(*) INTO v_loans FROM audit_log
+  SELECT count(*) INTO v_loans FROM audit_logs
    WHERE audit_id > v_from AND table_name = 'transaction' AND action = 'insert' AND actor_type = 'staff' AND actor_id = v_lib;
-  SELECT count(*) INTO v_fines FROM audit_log
+  SELECT count(*) INTO v_fines FROM audit_logs
    WHERE audit_id > v_from AND table_name = 'fine' AND action = 'insert' AND actor_type = 'staff' AND actor_id = v_lib;
-  SELECT count(*) INTO v_system FROM audit_log
+  SELECT count(*) INTO v_system FROM audit_logs
    WHERE audit_id > v_from AND table_name = 'book_request' AND actor_type = 'system' AND actor_id IS NULL
      AND detail -> 'status' ->> 'new' = 'expired';
-  SELECT count(*) INTO v_hash_rows FROM audit_log
+  SELECT count(*) INTO v_hash_rows FROM audit_logs
    WHERE detail::text LIKE '%password_hash%' OR detail::text LIKE '%$2y$%';
 
-  PERFORM pg_temp.record(10, 'every change above leaves an audit_log row with the right actor',
+  PERFORM pg_temp.record(10, 'every change above leaves an audit_logs row with the right actor',
     v_approved >= 3 AND v_member_inserts >= 8 AND v_member_wrong = 0 AND v_loans >= 4 AND v_fines >= 3
       AND v_system >= 1 AND v_hash_rows = 0 AND (v_pw_detail ->> 'password_changed') = 'true',
     format('approvals by librarian %s, member requests %s (wrong actor %s), loans %s, fines %s, system expiries %s, rows with a hash %s, password change detail %s',
            v_approved, v_member_inserts, v_member_wrong, v_loans, v_fines, v_system, v_hash_rows, v_pw_detail));
 EXCEPTION WHEN others THEN
-  PERFORM pg_temp.record(10, 'every change above leaves an audit_log row with the right actor', false, SQLERRM);
+  PERFORM pg_temp.record(10, 'every change above leaves an audit_logs row with the right actor', false, SQLERRM);
 END $$;
 
 -- ---------------------------------------------------------------------------
@@ -694,29 +710,29 @@ EXCEPTION WHEN others THEN
 END $$;
 
 -- ---------------------------------------------------------------------------
--- 19. the sign-in story is in audit_log, without any hash or token
+-- 19. the sign-in story is in audit_logs, without any hash or token
 -- ---------------------------------------------------------------------------
 DO $$
 DECLARE v_actions text[]; v_leaks int; v_trigger_dupes int; v_login_actor boolean;
 BEGIN
   SELECT array_agg(DISTINCT a.action ORDER BY a.action) INTO v_actions
-    FROM audit_log a, t_meta m
+    FROM audit_logs a, t_meta m
    WHERE a.audit_id > m.audit_from
      AND a.action IN ('login', 'logout', 'sign_up', 'password_changed', 'password_reset_by_staff', 'password_reset_requested', 'password_reset');
   SELECT count(*) INTO v_leaks
-    FROM audit_log a, t_meta m
+    FROM audit_logs a, t_meta m
    WHERE a.audit_id > m.audit_from
      AND (a.detail::text ~ '\$2[aby]\$|\$argon2' OR a.detail::text ~ '[0-9a-f]{64}' OR a.detail ? 'password_hash' OR a.detail ? 'token_hash');
   -- The password routines do not also leave a plain "update" row from the trigger
   -- (test 10 updates a hash directly on purpose, so only accounts the routines touched are counted).
   SELECT count(*) INTO v_trigger_dupes
-    FROM audit_log a, t_meta m
+    FROM audit_logs a, t_meta m
    WHERE a.audit_id > m.audit_from AND a.action = 'update' AND a.table_name IN ('student', 'teacher', 'staff')
      AND a.detail ? 'password_changed'
-     AND EXISTS (SELECT 1 FROM audit_log b
+     AND EXISTS (SELECT 1 FROM audit_logs b
                   WHERE b.table_name = a.table_name AND b.record_id = a.record_id
                     AND b.action IN ('password_changed', 'password_reset', 'password_reset_by_staff'));
-  v_login_actor := EXISTS (SELECT 1 FROM audit_log a, t_meta m WHERE a.audit_id > m.audit_from AND a.action = 'login'
+  v_login_actor := EXISTS (SELECT 1 FROM audit_logs a, t_meta m WHERE a.audit_id > m.audit_from AND a.action = 'login'
                              AND a.actor_type = 'student' AND a.actor_id = pg_temp.id('signup_student'));
   PERFORM pg_temp.record(19, 'login, logout, sign_up and password resets are audited, with no hash or token in any row',
     v_actions @> ARRAY['login', 'logout', 'password_changed', 'password_reset', 'password_reset_by_staff', 'password_reset_requested', 'sign_up']
@@ -785,7 +801,7 @@ DECLARE
   v_listed int; v_total bigint; v_get record; v_status text;
 BEGIN
   PERFORM pg_temp.act('staff', v_lib);
-  v_loan := fn_issue_book_direct(v_s, NULL, v_b, v_lib);
+  v_loan := pg_temp.issue(v_s, NULL, v_b, v_lib);
   BEGIN PERFORM fn_create_fine(999999, 'damaged', 100, v_lib);
   EXCEPTION WHEN SQLSTATE 'LM002' THEN v_missing := SQLERRM; END;
   BEGIN PERFORM fn_create_fine(v_loan, 'damaged', 0, v_lib);
@@ -793,7 +809,7 @@ BEGIN
   BEGIN PERFORM fn_create_fine(v_loan, 'late', 50, v_lib);
   EXCEPTION WHEN SQLSTATE 'LM001' THEN v_kind := SQLERRM; END;
   v_fine := fn_create_fine(v_loan, 'damaged', 250.5, v_lib);
-  PERFORM fn_return_book(v_loan, v_lib, 'good');   -- an overdue fine can be added by hand only once the loan is back
+  PERFORM pg_temp.give_back(v_loan, v_lib, 'good');   -- an overdue fine can be added by hand only once the loan is back
   v_over1 := fn_create_fine(v_loan, 'overdue', 30, v_lib);
   BEGIN PERFORM fn_create_fine(v_loan, 'overdue', 30, v_lib);
   EXCEPTION WHEN SQLSTATE 'LM001' THEN v_over2 := SQLERRM; END;
@@ -894,7 +910,7 @@ EXCEPTION WHEN others THEN
 END $$;
 
 -- ---------------------------------------------------------------------------
--- 24. Transaction: fn_list_transactions filters by status, person and date; fn_get_transaction; your own profile only
+-- 24. Transaction: view_transactions filters by status, person and date; fn_get_transaction; your own profile only
 -- ---------------------------------------------------------------------------
 DO $$
 DECLARE
@@ -905,13 +921,13 @@ DECLARE
   v_l1 int; v_l2 int; v_active int; v_past int; v_other int; v_dated int; v_get record; v_total bigint; v_profile text; v_name text;
 BEGIN
   PERFORM pg_temp.act('staff', v_lib);
-  v_l1 := fn_issue_book_direct(v_s, NULL, v_b1, v_lib);
-  v_l2 := fn_issue_book_direct(v_s, NULL, v_b2, v_lib);
-  PERFORM fn_return_book(v_l2, v_lib, 'good');
-  SELECT count(*), max(total_count) INTO v_active, v_total FROM fn_list_transactions('active', NULL, NULL, NULL, v_s, NULL);
-  SELECT count(*) INTO v_past FROM fn_list_transactions('past', NULL, NULL, NULL, v_s, NULL);
-  SELECT count(*) INTO v_other FROM fn_list_transactions(NULL, NULL, NULL, NULL, v_s + 100000, NULL);
-  SELECT count(*) INTO v_dated FROM fn_list_transactions('all', 'Test book t24', current_date + 1, NULL, NULL, NULL);
+  v_l1 := pg_temp.issue(v_s, NULL, v_b1, v_lib);
+  v_l2 := pg_temp.issue(v_s, NULL, v_b2, v_lib);
+  PERFORM pg_temp.give_back(v_l2, v_lib, 'good');
+  SELECT count(*), max(total_count) INTO v_active, v_total FROM view_transactions('active', NULL, NULL, NULL, v_s, NULL);
+  SELECT count(*) INTO v_past FROM view_transactions('past', NULL, NULL, NULL, v_s, NULL);
+  SELECT count(*) INTO v_other FROM view_transactions(NULL, NULL, NULL, NULL, v_s + 100000, NULL);
+  SELECT count(*) INTO v_dated FROM view_transactions('all', 'Test book t24', current_date + 1, NULL, NULL, NULL);
   SELECT * INTO v_get FROM fn_get_transaction(v_l1);
   -- fn_update_my_profile: you, and only you.
   PERFORM pg_temp.act('student', v_s);
@@ -920,13 +936,13 @@ BEGIN
   PERFORM pg_temp.act('student', v_s + 1);
   BEGIN PERFORM fn_update_my_profile('student', v_s, 'Hacker', NULL, 'Student', NULL, NULL);
   EXCEPTION WHEN SQLSTATE 'LM004' THEN v_profile := SQLERRM; END;
-  PERFORM pg_temp.record(24, 'fn_list_transactions filters by status, person and date; fn_get_transaction; profiles change only your own',
+  PERFORM pg_temp.record(24, 'view_transactions filters by status, person and date; fn_get_transaction; profiles change only your own',
     v_active = 1 AND v_total = 1 AND v_past = 1 AND v_other = 0 AND v_dated = 0 AND v_get.book_id = v_b1
       AND v_get.display_status = 'borrowed' AND v_name = 'Renamed' AND v_profile IS NOT NULL,
     format('active %s (total %s), past %s, someone else %s, borrowed after tomorrow %s | get book %s %s | renamed %s | other person: %s',
            v_active, v_total, v_past, v_other, v_dated, v_get.book_id, v_get.display_status, v_name, coalesce(v_profile, 'not refused')));
 EXCEPTION WHEN others THEN
-  PERFORM pg_temp.record(24, 'fn_list_transactions filters by status, person and date; fn_get_transaction; profiles change only your own', false, SQLERRM);
+  PERFORM pg_temp.record(24, 'view_transactions filters by status, person and date; fn_get_transaction; profiles change only your own', false, SQLERRM);
 END $$;
 
 -- ---------------------------------------------------------------------------
@@ -942,13 +958,13 @@ DECLARE
   v_loan int; v_wait int; v_approve text; v_gone text;
 BEGIN
   PERFORM pg_temp.act('staff', v_lib);
-  v_loan := fn_issue_book_direct(v_a, NULL, v_book, v_lib);           -- the only copy goes out
+  v_loan := pg_temp.issue(v_a, NULL, v_book, v_lib);           -- the only copy goes out
   PERFORM pg_temp.act('student', v_b);
   v_wait := fn_create_request(v_b, NULL, v_book);                       -- allowed: it waits
   PERFORM pg_temp.act('staff', v_lib);
   BEGIN PERFORM fn_approve_request(v_wait, v_lib, current_date + 1, '09:00', 'Ready', 'Ready for pickup.');
   EXCEPTION WHEN SQLSTATE 'LM003' THEN v_approve := SQLERRM; END;
-  PERFORM fn_return_book(v_loan, v_lib, 'lost', NULL);                  -- the copy is lost: none left at all
+  PERFORM pg_temp.give_back(v_loan, v_lib, 'lost', NULL);                  -- the copy is lost: none left at all
   PERFORM pg_temp.act('student', v_c);
   BEGIN PERFORM fn_create_request(v_c, NULL, v_book);
   EXCEPTION WHEN SQLSTATE 'LM001' THEN v_gone := SQLERRM; END;
@@ -1053,45 +1069,45 @@ DECLARE
   v_php_id int; v_php_email text := 'crypt.php.' || txid_current() || '@test.example';
   v_lock text; v_inactive text; v_app text := 'allowed'; v_n int;
 BEGIN
-  SELECT status, user_id INTO r FROM fn_register_user('student', 'Crypt', NULL, 'Tester', v_email, v_pw, 'BSIT', 2, NULL, NULL, '10.28.0.1');
+  SELECT status, user_id INTO r FROM register_user('student', 'Crypt', NULL, 'Tester', v_email, v_pw, 'BSIT', 2, NULL, NULL, '10.28.0.1');
   v_reg := r.status;
   SELECT password_hash INTO v_hash FROM student WHERE student_id = r.user_id;
   v_hash_ok := left(v_hash, 7) = '$2a$12$' AND fn_auth_hash_ok(v_hash);
   v_plain_in_row := v_hash LIKE '%' || v_pw || '%';
 
   -- Refusals come back as a status row, never as an error (an error would put the password in the server log).
-  SELECT status INTO v_dup   FROM fn_register_user('student', 'Crypt', NULL, 'Again', upper(v_email), v_pw, 'BSIT', 2, NULL, NULL, NULL);
-  SELECT status INTO v_short FROM fn_register_user('student', 'Crypt', NULL, 'Short', 'short.' || v_email, 'abc', 'BSIT', 2, NULL, NULL, NULL);
-  SELECT status INTO v_staff FROM fn_register_user('staff', 'Crypt', NULL, 'Staff', 'staff.' || v_email, v_pw, NULL, NULL, 'IT', NULL, NULL);
-  SELECT status INTO v_junk  FROM fn_register_user('student', 'Crypt', NULL, 'Year', 'year.' || v_email, v_pw, 'BSIT', 9, NULL, NULL, NULL);
+  SELECT status INTO v_dup   FROM register_user('student', 'Crypt', NULL, 'Again', upper(v_email), v_pw, 'BSIT', 2, NULL, NULL, NULL);
+  SELECT status INTO v_short FROM register_user('student', 'Crypt', NULL, 'Short', 'short.' || v_email, 'abc', 'BSIT', 2, NULL, NULL, NULL);
+  SELECT status INTO v_staff FROM register_user('staff', 'Crypt', NULL, 'Staff', 'staff.' || v_email, v_pw, NULL, NULL, 'IT', NULL, NULL);
+  SELECT status INTO v_junk  FROM register_user('student', 'Crypt', NULL, 'Year', 'year.' || v_email, v_pw, 'BSIT', 9, NULL, NULL, NULL);
 
-  SELECT status INTO v_good    FROM fn_authenticate_user(v_email, '10.28.0.2', 'member', v_pw);
-  SELECT status INTO v_bad     FROM fn_authenticate_user(v_email, '10.28.0.2', 'member', v_pw || 'x');
-  SELECT status INTO v_unknown FROM fn_authenticate_user('nobody.' || v_email, '10.28.0.3', 'member', v_pw);
-  SELECT status, error_code INTO v_kind, v_kind_code FROM fn_authenticate_user(v_email, '10.28.0.2', 'banana', v_pw);
-  SELECT status INTO v_null    FROM fn_authenticate_user(NULL, NULL, NULL, NULL);
+  SELECT status INTO v_good    FROM authenticate_user(v_email, '10.28.0.2', 'member', v_pw);
+  SELECT status INTO v_bad     FROM authenticate_user(v_email, '10.28.0.2', 'member', v_pw || 'x');
+  SELECT status INTO v_unknown FROM authenticate_user('nobody.' || v_email, '10.28.0.3', 'member', v_pw);
+  SELECT status, error_code INTO v_kind, v_kind_code FROM authenticate_user(v_email, '10.28.0.2', 'banana', v_pw);
+  SELECT status INTO v_null    FROM authenticate_user(NULL, NULL, NULL, NULL);
 
   -- A hash made by PHP ($2y$) is read too: same bcrypt, different prefix.
   INSERT INTO student (first_name, last_name, course, year_level, email, password_hash)
   VALUES ('Crypt', 'Php', 'BSIT', 1, v_php_email, '$2y$' || substr(extensions.crypt(v_pw, extensions.gen_salt('bf', 4)), 5))
   RETURNING student_id INTO v_php_id;
-  SELECT status INTO v_php FROM fn_authenticate_user(v_php_email, '10.28.0.4', 'member', v_pw);
+  SELECT status INTO v_php FROM authenticate_user(v_php_email, '10.28.0.4', 'member', v_pw);
 
   -- Five wrong passwords lock the email, even for the right password. The refused 6th try is not recorded: a try made
   -- while locked must not extend the lock, so there are 5 failure rows, not 6 (checks 44 and 45).
-  FOR i IN 1..5 LOOP PERFORM 1 FROM fn_authenticate_user(v_php_email, '10.28.0.5', 'member', 'wrong-' || i); END LOOP;
-  SELECT status INTO v_lock FROM fn_authenticate_user(v_php_email, '10.28.0.5', 'member', v_pw);
+  FOR i IN 1..5 LOOP PERFORM 1 FROM authenticate_user(v_php_email, '10.28.0.5', 'member', 'wrong-' || i); END LOOP;
+  SELECT status INTO v_lock FROM authenticate_user(v_php_email, '10.28.0.5', 'member', v_pw);
   SELECT count(*) INTO v_n FROM login_attempt WHERE email = v_php_email AND NOT success;
 
   UPDATE student SET is_active = false WHERE email = v_email;
-  SELECT status INTO v_inactive FROM fn_authenticate_user(v_email, '10.28.0.6', 'member', v_pw);
+  SELECT status INTO v_inactive FROM authenticate_user(v_email, '10.28.0.6', 'member', v_pw);
 
   -- The hashing helper is internal: the site's role cannot run it.
   SET LOCAL ROLE lms_app;
   BEGIN PERFORM fn_pw_hash('x'); EXCEPTION WHEN insufficient_privilege THEN v_app := 'blocked'; END;
   RESET ROLE;
 
-  PERFORM pg_temp.record(28, 'pgcrypto: fn_register_user and fn_authenticate_user hash and check passwords in the database, and never raise',
+  PERFORM pg_temp.record(28, 'pgcrypto: register_user and authenticate_user hash and check passwords in the database, and never raise',
     v_reg = 'ok' AND v_hash_ok AND NOT v_plain_in_row
       AND v_dup = 'rule' AND v_short = 'rule' AND v_staff = 'rule' AND v_junk = 'rule'
       AND v_good = 'ok' AND v_bad = 'wrong' AND v_unknown = 'wrong' AND v_kind = 'error' AND v_kind_code = 'LM001' AND v_null = 'error'
@@ -1100,7 +1116,7 @@ BEGIN
            'right password %s | wrong %s | unknown email %s | bad kind %s | NULLs %s | PHP $2y$ hash %s | 6th try %s (%s failures) | inactive %s | lms_app and fn_pw_hash %s',
            v_reg, v_hash_ok, v_plain_in_row, v_dup, v_short, v_staff, v_junk, v_good, v_bad, v_unknown, v_kind, v_null, v_php, v_lock, v_n, v_inactive, v_app));
 EXCEPTION WHEN others THEN
-  PERFORM pg_temp.record(28, 'pgcrypto: fn_register_user and fn_authenticate_user hash and check passwords in the database, and never raise', false, SQLERRM);
+  PERFORM pg_temp.record(28, 'pgcrypto: register_user and authenticate_user hash and check passwords in the database, and never raise', false, SQLERRM);
 END $$;
 
 -- ---------------------------------------------------------------------------
@@ -1115,48 +1131,48 @@ DECLARE
   v_expired text; v_limit text; v_none text; v_inactive text; v_type text; v_null text;
   v_hash text; v_hash_ok boolean; v_open int; v_leak boolean; v_app text := 'allowed';
 BEGIN
-  SELECT * INTO g FROM fn_generate_otp('student', v_s, '10.29.0.1');
+  SELECT * INTO g FROM generate_otp('student', v_s, '10.29.0.1');
   v_code1 := g.code;
   SELECT code_hash INTO v_hash FROM user_otps WHERE student_id = v_s;
   v_hash_ok := g.status = 'ok' AND v_code1 ~ '^[0-9]{6}$' AND left(v_hash, 7) = '$2a$10$' AND v_hash NOT LIKE '%' || v_code1 || '%'
                AND g.to_email IS NOT NULL AND g.valid_until BETWEEN now() + interval '9 minutes' AND now() + interval '11 minutes';
 
   -- A newer code cancels the older one.
-  SELECT code INTO v_code2 FROM fn_generate_otp('student', v_s, '10.29.0.1');
-  SELECT status INTO v_old FROM fn_verify_otp('student', v_s, v_code1, '10.29.0.1');
+  SELECT code INTO v_code2 FROM generate_otp('student', v_s, '10.29.0.1');
+  SELECT status INTO v_old FROM verify_otp('student', v_s, v_code1, '10.29.0.1');
   SELECT count(*) INTO v_open FROM user_otps WHERE student_id = v_s AND used_at IS NULL;
 
   -- Wrong tries count down (the old code typed above was the first try on the new one), and the fifth cancels the
   -- code, even for the right code afterwards.
-  SELECT status, tries_left INTO v_wrong, v_left FROM fn_verify_otp('student', v_s, 'abcdef', '10.29.0.1');
-  PERFORM fn_verify_otp('student', v_s, '1', NULL);
-  PERFORM fn_verify_otp('student', v_s, '2', NULL);
-  SELECT status INTO v_locked FROM fn_verify_otp('student', v_s, 'wrong-5', NULL);
-  SELECT status INTO v_after_lock FROM fn_verify_otp('student', v_s, v_code2, NULL);
+  SELECT status, tries_left INTO v_wrong, v_left FROM verify_otp('student', v_s, 'abcdef', '10.29.0.1');
+  PERFORM verify_otp('student', v_s, '1', NULL);
+  PERFORM verify_otp('student', v_s, '2', NULL);
+  SELECT status INTO v_locked FROM verify_otp('student', v_s, 'wrong-5', NULL);
+  SELECT status INTO v_after_lock FROM verify_otp('student', v_s, v_code2, NULL);
 
   -- A fresh code works once, with spaces ignored.
-  SELECT code INTO v_code3 FROM fn_generate_otp('student', v_s, NULL);
-  SELECT status INTO v_space FROM fn_verify_otp('student', v_s, ' ' || substr(v_code3, 1, 3) || ' ' || substr(v_code3, 4) || ' ', NULL);
-  SELECT status INTO v_again FROM fn_verify_otp('student', v_s, v_code3, NULL);
+  SELECT code INTO v_code3 FROM generate_otp('student', v_s, NULL);
+  SELECT status INTO v_space FROM verify_otp('student', v_s, ' ' || substr(v_code3, 1, 3) || ' ' || substr(v_code3, 4) || ' ', NULL);
+  SELECT status INTO v_again FROM verify_otp('student', v_s, v_code3, NULL);
 
   -- Ten minutes: a code past its time is expired.
-  PERFORM 1 FROM fn_generate_otp('student', v_s2, NULL);
+  PERFORM 1 FROM generate_otp('student', v_s2, NULL);
   UPDATE user_otps SET created_at = now() - interval '20 minutes', expires_at = now() - interval '10 minutes' WHERE student_id = v_s2;
-  SELECT status INTO v_expired FROM fn_verify_otp('student', v_s2, '000000', NULL);
+  SELECT status INTO v_expired FROM verify_otp('student', v_s2, '000000', NULL);
 
   -- At most 5 codes an hour per account.
-  FOR i IN 1..4 LOOP PERFORM 1 FROM fn_generate_otp('student', v_s2, NULL); END LOOP;
-  SELECT status INTO v_limit FROM fn_generate_otp('student', v_s2, NULL);
+  FOR i IN 1..4 LOOP PERFORM 1 FROM generate_otp('student', v_s2, NULL); END LOOP;
+  SELECT status INTO v_limit FROM generate_otp('student', v_s2, NULL);
 
   -- No account, no code; nothing raises.
-  SELECT status INTO v_none FROM fn_generate_otp('student', 999999, NULL);
+  SELECT status INTO v_none FROM generate_otp('student', 999999, NULL);
   UPDATE student SET is_active = false WHERE student_id = v_s2;
-  SELECT status INTO v_inactive FROM fn_generate_otp('student', v_s2, NULL);
-  SELECT status INTO v_type FROM fn_generate_otp('banana', 1, NULL);
-  SELECT status INTO v_null FROM fn_verify_otp(NULL, NULL, NULL, NULL);
+  SELECT status INTO v_inactive FROM generate_otp('student', v_s2, NULL);
+  SELECT status INTO v_type FROM generate_otp('banana', 1, NULL);
+  SELECT status INTO v_null FROM verify_otp(NULL, NULL, NULL, NULL);
 
   SELECT bool_or(detail::text ~ '\$2|[0-9a-f]{20}' OR detail::text LIKE '%' || v_code1 || '%' OR detail::text LIKE '%' || v_code3 || '%')
-    INTO v_leak FROM audit_log WHERE action LIKE 'otp\_%' AND actor_id IN (v_s, v_s2);
+    INTO v_leak FROM audit_logs WHERE action LIKE 'otp\_%' AND actor_id IN (v_s, v_s2);
 
   SET LOCAL ROLE lms_app;
   BEGIN PERFORM count(*) FROM user_otps; EXCEPTION WHEN insufficient_privilege THEN v_app := 'blocked'; END;
@@ -1220,13 +1236,13 @@ BEGIN
   PERFORM fn_create_request(v_a, NULL, pg_temp.new_book(p_key || 'ra', 5, 100));
   PERFORM fn_create_request(v_b, NULL, pg_temp.new_book(p_key || 'rb', 5, 100));
   PERFORM fn_create_request(NULL, v_t, pg_temp.new_book(p_key || 'rt', 5, 100));
-  v_tx := fn_issue_book_direct(v_a, NULL, pg_temp.new_book(p_key || 'la', 5, 100), v_lib);
+  v_tx := pg_temp.issue(v_a, NULL, pg_temp.new_book(p_key || 'la', 5, 100), v_lib);
   INSERT INTO t_ctx VALUES (p_key || 'xa', v_tx) ON CONFLICT (key) DO UPDATE SET id = excluded.id;
   PERFORM fn_create_fine(v_tx, 'damaged', 50, v_lib);
-  v_tx := fn_issue_book_direct(v_b, NULL, pg_temp.new_book(p_key || 'lb', 5, 100), v_lib);
+  v_tx := pg_temp.issue(v_b, NULL, pg_temp.new_book(p_key || 'lb', 5, 100), v_lib);
   INSERT INTO t_ctx VALUES (p_key || 'xb', v_tx) ON CONFLICT (key) DO UPDATE SET id = excluded.id;
   PERFORM fn_create_fine(v_tx, 'damaged', 50, v_lib);
-  v_tx := fn_issue_book_direct(NULL, v_t, pg_temp.new_book(p_key || 'lt', 5, 100), v_lib);
+  v_tx := pg_temp.issue(NULL, v_t, pg_temp.new_book(p_key || 'lt', 5, 100), v_lib);
   INSERT INTO t_ctx VALUES (p_key || 'xt', v_tx) ON CONFLICT (key) DO UPDATE SET id = excluded.id;
   PERFORM fn_create_fine(v_tx, 'damaged', 50, v_lib);
   PERFORM fn_send_message(v_lib, v_a, NULL, 'general', 'Hello A', 'Body');
@@ -1341,25 +1357,25 @@ BEGIN
     EXCEPTION WHEN insufficient_privilege THEN v_noactor := 'blocked'; END;
     RESET ROLE;
 
-    -- Staff do their normal work through the routines, and the system procedure still runs.
+    -- Staff do their normal work through the routines, and the system routine still runs.
     SET LOCAL ROLE lms_app;
     PERFORM set_config('app.actor_type', 'staff', true), set_config('app.actor_id', v_lib::text, true);
-    PERFORM fn_return_book(v_xa, v_lib, 'good');
+    PERFORM pg_temp.give_back(v_xa, v_lib, 'good');
     PERFORM fn_pay_fine(v_fine_b, v_lib);
     v_staff_ok := 'worked';
-    CALL sp_mark_overdue();
+    PERFORM mark_overdue_transactions();
     v_system := 'worked';
     RESET ROLE;
     RAISE EXCEPTION 'undo' USING ERRCODE = 'LM999';
   EXCEPTION WHEN SQLSTATE 'LM999' THEN NULL;
   END;
-  PERFORM pg_temp.record(32, 'row level security on: a student can still request for themselves; another member''s row and a request with no actor are refused; staff routines and sp_mark_overdue still work',
+  PERFORM pg_temp.record(32, 'row level security on: a student can still request for themselves; another member''s row and a request with no actor are refused; staff routines and mark_overdue_transactions still work',
     v_member_ok AND v_cancel = 'refused' AND v_cancel_state = 'LM002' AND v_still IN ('pending', 'approved')
       AND v_other = 'blocked' AND v_noactor = 'blocked' AND v_staff_ok = 'worked' AND v_system = 'worked',
-    format('own request %s | cancelling another member''s request %s (%s), it is still %s | insert for another member as the owner %s | insert with no actor %s | staff return and pay %s | sp_mark_overdue %s',
+    format('own request %s | cancelling another member''s request %s (%s), it is still %s | insert for another member as the owner %s | insert with no actor %s | staff return and pay %s | mark_overdue_transactions %s',
            v_member_ok, v_cancel, v_cancel_state, v_still, v_other, v_noactor, v_staff_ok, v_system));
 EXCEPTION WHEN others THEN
-  PERFORM pg_temp.record(32, 'row level security on: a student can still request for themselves; another member''s row and a request with no actor are refused; staff routines and sp_mark_overdue still work', false, SQLERRM);
+  PERFORM pg_temp.record(32, 'row level security on: a student can still request for themselves; another member''s row and a request with no actor are refused; staff routines and mark_overdue_transactions still work', false, SQLERRM);
 END $$;
 
 -- ---------------------------------------------------------------------------
@@ -1378,9 +1394,9 @@ BEGIN
     PERFORM pg_temp.rls_people('t33');
     v_a := pg_temp.id('t33a'); v_c := pg_temp.new_student('t33c'); v_s := pg_temp.new_book('t33s', 5, 100);
     v_x1 := pg_temp.id('t33xa'); v_x2 := pg_temp.id('t33xb'); v_x3 := pg_temp.id('t33xt');
-    v_x4 := fn_issue_book_direct(v_c, NULL, pg_temp.new_book('t33p', 5, 100), v_lib);
-    v_x5 := fn_issue_book_direct(v_c, NULL, pg_temp.new_book('t33q', 5, 100), v_lib);
-    v_x6 := fn_issue_book_direct(v_c, NULL, pg_temp.new_book('t33r', 5, 100), v_lib);
+    v_x4 := pg_temp.issue(v_c, NULL, pg_temp.new_book('t33p', 5, 100), v_lib);
+    v_x5 := pg_temp.issue(v_c, NULL, pg_temp.new_book('t33q', 5, 100), v_lib);
+    v_x6 := pg_temp.issue(v_c, NULL, pg_temp.new_book('t33r', 5, 100), v_lib);
 
     -- Closed: today's weekday is not a working day (all day, whatever the clock says).
     UPDATE library_setting SET setting_value = ((extract(isodow FROM now() AT TIME ZONE 'Asia/Manila')::int % 7) + 1)::text WHERE setting_key = 'shift_days';
@@ -1390,7 +1406,7 @@ BEGIN
     -- The rule is off: a librarian works as before.
     SET LOCAL ROLE lms_app;
     PERFORM set_config('app.actor_type', 'staff', true), set_config('app.actor_id', v_lib::text, true);
-    PERFORM fn_return_book(v_x1, v_lib, 'good');
+    PERFORM pg_temp.give_back(v_x1, v_lib, 'good');
     v_off := 'worked';
     RESET ROLE;
 
@@ -1398,9 +1414,9 @@ BEGIN
 
     SET LOCAL ROLE lms_app;
     PERFORM set_config('app.actor_type', 'staff', true), set_config('app.actor_id', v_lib::text, true);
-    BEGIN PERFORM fn_return_book(v_x2, v_lib, 'good');
+    BEGIN PERFORM pg_temp.give_back(v_x2, v_lib, 'good');
     EXCEPTION WHEN SQLSTATE 'LM004' THEN GET STACKED DIAGNOSTICS v_msg = MESSAGE_TEXT; v_closed := 'refused'; END;
-    BEGIN PERFORM fn_issue_book_direct(v_c, NULL, v_s, v_lib);
+    BEGIN PERFORM pg_temp.issue(v_c, NULL, v_s, v_lib);
     EXCEPTION WHEN SQLSTATE 'LM004' THEN v_issue := 'refused'; END;
     BEGIN PERFORM fn_create_fine(v_x3, 'damaged', 20, v_lib);
     EXCEPTION WHEN SQLSTATE 'LM004' THEN v_fine := 'refused'; END;
@@ -1409,7 +1425,7 @@ BEGIN
     v_member := (SELECT count(*) FROM "transaction" WHERE student_id = v_a);
     -- An admin is exempt.
     PERFORM set_config('app.actor_type', 'staff', true), set_config('app.actor_id', v_admin::text, true);
-    PERFORM fn_return_book(v_x2, v_admin, 'good');
+    PERFORM pg_temp.give_back(v_x2, v_admin, 'good');
     v_admin_ok := 'worked';
     RESET ROLE;
 
@@ -1427,7 +1443,7 @@ BEGIN
     UPDATE library_setting SET setting_value = '1,2,3,4,5,6,7' WHERE setting_key = 'shift_days';
     SET LOCAL ROLE lms_app;
     PERFORM set_config('app.actor_type', 'staff', true), set_config('app.actor_id', v_lib::text, true);
-    PERFORM fn_return_book(v_x4, v_lib, 'good');
+    PERFORM pg_temp.give_back(v_x4, v_lib, 'good');
     v_open := 'worked';
     RESET ROLE;
 
@@ -1436,7 +1452,7 @@ BEGIN
     UPDATE security_switch SET is_on = false WHERE switch_name = 'shift';
     SET LOCAL ROLE lms_app;
     PERFORM set_config('app.actor_type', 'staff', true), set_config('app.actor_id', v_lib::text, true);
-    PERFORM fn_return_book(v_x5, v_lib, 'good');
+    PERFORM pg_temp.give_back(v_x5, v_lib, 'good');
     v_switched_off := 'worked';
     RESET ROLE;
 
@@ -1471,9 +1487,9 @@ DECLARE
   v_b4 int := pg_temp.new_book('t34d', 5, 100);
   v_x1 int; v_x2 int; v_x3 int; v_xt int; v_fine int; v_fine2 int;
   v_ok_borrow boolean; v_ok_due boolean; v_past text := 'allowed'; v_far text := 'allowed'; v_teacher boolean;
-  v_view_case int; v_view_search int; v_view_same boolean; v_cols boolean;
+  v_view_case int; v_view_search int; v_cols boolean;
   v_ret boolean; v_late boolean; v_noactor text := 'allowed'; v_actor_ret boolean;
-  v_expected int; v_marked int; v_again int; v_status text; v_system boolean; v_proc boolean;
+  v_expected int; v_marked int; v_again int; v_status text; v_system boolean;
 BEGIN
   BEGIN
     INSERT INTO teacher (first_name, last_name, department, email, password_hash)
@@ -1496,11 +1512,9 @@ BEGIN
     CALL borrow_book(NULL, v_b3, v_lib, NULL, v_xt, v_t);
     v_teacher := (SELECT teacher_id = v_t AND student_id IS NULL FROM transaction WHERE transaction_id = v_xt);
 
-    -- view_transactions: the status in any case, a search on the borrower or the title, and the older name gives the same rows
+    -- view_transactions: the status in any case, a search on the borrower or the title
     SELECT count(*) INTO v_view_case FROM view_transactions('BoRRowed', 'T34');
     SELECT count(*) INTO v_view_search FROM view_transactions('all', 'Test book t34a');
-    v_view_same := (SELECT array_agg(transaction_id ORDER BY transaction_id) FROM view_transactions('borrowed', 'T34'))
-                 = (SELECT array_agg(transaction_id ORDER BY transaction_id) FROM fn_list_transactions('borrowed', 'T34'));
     v_cols := (SELECT bool_and(borrower_name IS NOT NULL AND book_title IS NOT NULL AND issued_by_name IS NOT NULL) FROM view_transactions('all', 'T34'));
 
     -- return_book: 'returned', the copy comes back, no fine when on time; INOUT p_fine_id is NULL then
@@ -1517,30 +1531,27 @@ BEGIN
     v_actor_ret := (SELECT status = 'returned' FROM transaction WHERE transaction_id = v_xt);
     PERFORM pg_temp.act('', NULL);
 
-    -- mark_overdue_transactions: how many changed, done by the system; the procedure still works
+    -- mark_overdue_transactions: how many changed, done by the system
     CALL borrow_book(v_s2, v_b4, v_lib, NULL, v_x3);
     UPDATE transaction SET date_borrowed = current_date - 30, due_date = current_date - 2 WHERE transaction_id = v_x3;
     SELECT count(*) INTO v_expected FROM transaction WHERE status = 'borrowed' AND due_date < current_date;
     v_marked := mark_overdue_transactions();
     SELECT status INTO v_status FROM transaction WHERE transaction_id = v_x3;
     v_again := mark_overdue_transactions();
-    v_system := EXISTS (SELECT 1 FROM audit_log WHERE table_name = 'transaction' AND record_id = v_x3::text AND action = 'update'
+    v_system := EXISTS (SELECT 1 FROM audit_logs WHERE table_name = 'transaction' AND record_id = v_x3::text AND action = 'update'
                           AND actor_type = 'system' AND detail -> 'status' ->> 'new' = 'overdue');
-    UPDATE transaction SET status = 'borrowed' WHERE transaction_id = v_x3;
-    CALL sp_mark_overdue();
-    v_proc := (SELECT status = 'overdue' FROM transaction WHERE transaction_id = v_x3);
     RAISE EXCEPTION 'undo' USING ERRCODE = 'LM999';
   EXCEPTION WHEN SQLSTATE 'LM999' THEN NULL;
   END;
   PERFORM pg_temp.record(34, 'Doc 1: borrow_book, view_transactions, return_book and mark_overdue_transactions work as the document says, with the extras optional',
     v_ok_borrow AND v_ok_due AND v_past = 'refused' AND v_far = 'refused' AND v_teacher
-      AND v_view_case >= 2 AND v_view_search = 1 AND v_view_same AND v_cols
+      AND v_view_case >= 2 AND v_view_search = 1 AND v_cols
       AND v_ret AND v_late AND v_noactor = 'refused' AND v_actor_ret
-      AND v_marked = v_expected AND v_expected >= 1 AND v_status = 'overdue' AND v_again = 0 AND v_system AND v_proc,
-    format('borrow_book: default due and one copy off the shelf %s, own due date %s, past date %s, 181 days %s, teacher %s | view_transactions: "BoRRowed" + search %s rows, by title %s, same as fn_list_transactions %s, joined names %s | '
-           'return_book: on time %s, late fine id %s, no staff and nobody signed in %s, signed-in staff %s | mark_overdue_transactions: changed %s of %s, status %s, again %s, audited as the system %s, sp_mark_overdue still works %s',
-           v_ok_borrow, v_ok_due, v_past, v_far, v_teacher, v_view_case, v_view_search, v_view_same, v_cols, v_ret, v_late, v_noactor, v_actor_ret,
-           v_marked, v_expected, v_status, v_again, v_system, v_proc));
+      AND v_marked = v_expected AND v_expected >= 1 AND v_status = 'overdue' AND v_again = 0 AND v_system,
+    format('borrow_book: default due and one copy off the shelf %s, own due date %s, past date %s, 181 days %s, teacher %s | view_transactions: "BoRRowed" + search %s rows, by title %s, joined names %s | '
+           'return_book: on time %s, late fine id %s, no staff and nobody signed in %s, signed-in staff %s | mark_overdue_transactions: changed %s of %s, status %s, again %s, audited as the system %s',
+           v_ok_borrow, v_ok_due, v_past, v_far, v_teacher, v_view_case, v_view_search, v_cols, v_ret, v_late, v_noactor, v_actor_ret,
+           v_marked, v_expected, v_status, v_again, v_system));
 EXCEPTION WHEN others THEN
   PERFORM pg_temp.record(34, 'Doc 1: borrow_book, view_transactions, return_book and mark_overdue_transactions work as the document says, with the extras optional', false, SQLERRM);
 END $$;
@@ -1576,7 +1587,7 @@ BEGIN
     CALL delete_wrong_transaction(v_x1, v_admin);
     v_gone := NOT EXISTS (SELECT 1 FROM transaction WHERE transaction_id = v_x1);
     v_avail_back := pg_temp.avail(v_b1) = 5;
-    v_audit := EXISTS (SELECT 1 FROM audit_log WHERE table_name = 'transaction' AND action = 'delete' AND record_id = v_x1::text
+    v_audit := EXISTS (SELECT 1 FROM audit_logs WHERE table_name = 'transaction' AND action = 'delete' AND record_id = v_x1::text
                          AND actor_type = 'staff' AND actor_id = v_admin AND (detail ->> 'student_id')::int = v_s1);
 
     -- history stays: a returned loan, a loan with a fine, a lost loan, and a loan that does not exist
@@ -1650,7 +1661,7 @@ BEGIN
     BEGIN PERFORM fn_delete_book(v_free, v_lib); EXCEPTION WHEN SQLSTATE 'LM004' THEN v_lib_book := 'refused'; END;
     PERFORM fn_delete_book(v_free, v_admin);
     v_book_gone := NOT EXISTS (SELECT 1 FROM book WHERE book_id = v_free);
-    v_book_audit := EXISTS (SELECT 1 FROM audit_log WHERE table_name = 'book' AND action = 'delete' AND record_id = v_free::text
+    v_book_audit := EXISTS (SELECT 1 FROM audit_logs WHERE table_name = 'book' AND action = 'delete' AND record_id = v_free::text
                               AND actor_type = 'staff' AND actor_id = v_admin);
     CALL borrow_book(v_s, v_used, v_lib, NULL, v_x);
     BEGIN PERFORM fn_delete_book(v_used, v_admin); EXCEPTION WHEN SQLSTATE 'LM001' THEN v_loan_book := 'refused'; END;
@@ -1660,7 +1671,7 @@ BEGIN
 
     -- fn_delete_fine: unpaid only
     v_f1 := fn_create_fine(v_x, 'damaged', 30, v_lib);
-    PERFORM fn_return_book(v_x, v_lib, 'good');   -- a lost or overdue fine can be added by hand only once the loan is back
+    PERFORM pg_temp.give_back(v_x, v_lib, 'good');   -- a lost or overdue fine can be added by hand only once the loan is back
     v_f2 := fn_create_fine(v_x, 'lost', 40, v_lib);
     v_f3 := fn_create_fine(v_x, 'overdue', 50, v_lib);
     PERFORM fn_pay_fine(v_f2, v_lib);
@@ -1674,7 +1685,7 @@ BEGIN
     PERFORM pg_temp.act('', NULL);
     v_onearg := NOT EXISTS (SELECT 1 FROM fine WHERE fine_id = v_f1);
     v_fine_gone := EXISTS (SELECT 1 FROM fine WHERE fine_id IN (v_f2, v_f3));   -- the paid and the waived one are still there
-    v_fine_audit := EXISTS (SELECT 1 FROM audit_log WHERE table_name = 'fine' AND action = 'delete' AND record_id = v_f1::text
+    v_fine_audit := EXISTS (SELECT 1 FROM audit_logs WHERE table_name = 'fine' AND action = 'delete' AND record_id = v_f1::text
                               AND actor_type = 'staff' AND actor_id = v_admin);
     RAISE EXCEPTION 'undo' USING ERRCODE = 'LM999';
   EXCEPTION WHEN SQLSTATE 'LM999' THEN NULL;
@@ -1698,7 +1709,7 @@ DECLARE
   v_pw text := 'Doc2-Alias-Pass1';
   r record; v_id int; v_reg text; v_hash text; v_dup text; v_ok text; v_bad text; v_kind text; v_kind_code text;
   v_otp text; v_code text; v_verify text; v_again text;
-  v_same boolean; v_view boolean; v_app text := 'allowed'; v_app_write text := 'allowed'; v_n1 bigint; v_n2 bigint;
+  v_table boolean; v_priv boolean; v_app text := 'allowed'; v_app_read text := 'blocked'; v_app_update text := 'allowed'; v_app_delete text := 'allowed'; v_n bigint;
 BEGIN
   SELECT status, user_id INTO r FROM register_user('student', 'Doc', NULL, 'Two', v_email, v_pw, 'BSIT', 2, NULL, NULL, '10.37.0.1');
   v_reg := r.status; v_id := r.user_id;
@@ -1711,27 +1722,30 @@ BEGIN
   SELECT status INTO v_verify FROM verify_otp('student', v_id, v_code, '10.37.0.2');
   SELECT status INTO v_again FROM verify_otp('student', v_id, v_code, '10.37.0.2');
 
-  -- the alias is the same routine: same columns, same answers
-  v_same := (SELECT status FROM authenticate_user(v_email, '10.37.0.3', 'member', v_pw)) = (SELECT status FROM fn_authenticate_user(v_email, '10.37.0.3', 'member', v_pw));
+  -- audit_logs is the audit trail itself: a table (not a view) with rows in it
+  SELECT count(*) INTO v_n FROM audit_logs;
+  v_table := (SELECT c.relkind = 'r' FROM pg_class c WHERE c.oid = to_regclass('lms.audit_logs')) AND v_n > 0;
 
-  -- audit_logs is audit_log under the document's name: the same rows, one trail
-  SELECT count(*) INTO v_n1 FROM audit_logs;
-  SELECT count(*) INTO v_n2 FROM audit_log;
-  v_view := v_n1 = v_n2 AND v_n1 > 0;
-
+  -- the site's role can run all four (05_roles.sql grants the whole schema) and really sign in; it can read audit_logs but not change it
+  SELECT count(*) = 4 AND bool_and(has_function_privilege('lms_app', p.oid, 'EXECUTE')) INTO v_priv
+    FROM pg_proc p WHERE p.pronamespace = 'lms'::regnamespace AND p.proname IN ('register_user', 'authenticate_user', 'generate_otp', 'verify_otp');
   SET LOCAL ROLE lms_app;
   PERFORM status FROM authenticate_user(v_email, '10.37.0.4', 'member', v_pw);
   v_app := 'worked';
-  BEGIN UPDATE lms.audit_logs SET action = 'x' WHERE false; EXCEPTION WHEN insufficient_privilege THEN v_app_write := 'blocked'; END;
+  PERFORM count(*) FROM lms.audit_logs;
+  v_app_read := 'allowed';
+  BEGIN UPDATE lms.audit_logs SET action = 'x' WHERE false; EXCEPTION WHEN insufficient_privilege THEN v_app_update := 'blocked'; END;
+  BEGIN DELETE FROM lms.audit_logs WHERE false; EXCEPTION WHEN insufficient_privilege THEN v_app_delete := 'blocked'; END;
   RESET ROLE;
 
-  PERFORM pg_temp.record(37, 'Doc 2 names: register_user, authenticate_user, generate_otp, verify_otp and audit_logs work exactly like the routines they stand for',
+  PERFORM pg_temp.record(37, 'Doc 2 names: register_user, authenticate_user, generate_otp and verify_otp are the real routines (pgcrypto hash, duplicate refused, right and wrong password, bad kind, code round trip), lms_app may run all four, and audit_logs is the audit trail',
     v_reg = 'ok' AND v_hash = '$2a$12$' AND v_dup = 'rule' AND v_ok = 'ok' AND v_bad = 'wrong' AND v_kind = 'error' AND v_kind_code = 'LM001'
-      AND v_otp = 'ok' AND v_verify = 'ok' AND v_again = 'expired' AND v_same AND v_view AND v_app = 'worked' AND v_app_write = 'blocked',
-    format('register_user %s (hash %s), duplicate %s | authenticate_user: right %s, wrong %s, bad kind %s (%s), same as fn_authenticate_user %s | generate_otp %s, verify_otp %s, again %s | audit_logs has the same %s rows as audit_log %s | lms_app runs it %s, cannot write to audit_logs %s',
-           v_reg, v_hash, v_dup, v_ok, v_bad, v_kind, v_kind_code, v_same, v_otp, v_verify, v_again, v_n1, v_view, v_app, v_app_write));
+      AND v_otp = 'ok' AND v_verify = 'ok' AND v_again = 'expired' AND v_priv AND v_table AND v_app = 'worked'
+      AND v_app_read = 'allowed' AND v_app_update = 'blocked' AND v_app_delete = 'blocked',
+    format('register_user %s (hash %s), duplicate %s | authenticate_user: right %s, wrong %s, bad kind %s (%s) | generate_otp %s, verify_otp %s, again %s | lms_app may run all four %s, sign-in as lms_app %s | audit_logs is a table with %s rows %s, lms_app: read %s, UPDATE %s, DELETE %s',
+           v_reg, v_hash, v_dup, v_ok, v_bad, v_kind, v_kind_code, v_otp, v_verify, v_again, v_priv, v_app, v_n, v_table, v_app_read, v_app_update, v_app_delete));
 EXCEPTION WHEN others THEN
-  PERFORM pg_temp.record(37, 'Doc 2 names: register_user, authenticate_user, generate_otp, verify_otp and audit_logs work exactly like the routines they stand for', false, SQLERRM);
+  PERFORM pg_temp.record(37, 'Doc 2 names: register_user, authenticate_user, generate_otp and verify_otp are the real routines (pgcrypto hash, duplicate refused, right and wrong password, bad kind, code round trip), lms_app may run all four, and audit_logs is the audit trail', false, SQLERRM);
 END $$;
 
 -- ---------------------------------------------------------------------------
@@ -1750,7 +1764,7 @@ BEGIN
   BEGIN
     PERFORM pg_temp.act('staff', v_lib);
     -- (i) (ii) (iii) a loan that is still out: no overdue or lost fine by hand, a damaged one is fine
-    v_xa := fn_issue_book_direct(pg_temp.new_student('t38a'), NULL, v_book, v_lib);
+    v_xa := pg_temp.issue(pg_temp.new_student('t38a'), NULL, v_book, v_lib);
     BEGIN PERFORM fn_create_fine(v_xa, 'overdue', 30, v_lib);
     EXCEPTION WHEN SQLSTATE 'LM001' THEN v_i := SQLERRM; END;
     BEGIN PERFORM fn_create_fine(v_xa, 'lost', 500, v_lib);
@@ -1758,32 +1772,32 @@ BEGIN
     v_iii := fn_create_fine(v_xa, 'damaged', 50, v_lib);
 
     -- (iv) a late loan: the hand-made overdue fine is refused, then the return makes the overdue fine, once
-    v_xb := fn_issue_book_direct(pg_temp.new_student('t38b'), NULL, v_book, v_lib);
+    v_xb := pg_temp.issue(pg_temp.new_student('t38b'), NULL, v_book, v_lib);
     UPDATE transaction SET date_borrowed = current_date - 18, due_date = current_date - 4 WHERE transaction_id = v_xb;
     BEGIN PERFORM fn_create_fine(v_xb, 'overdue', 30, v_lib);
     EXCEPTION WHEN SQLSTATE 'LM001' THEN v_late_manual := SQLERRM; END;
-    BEGIN PERFORM fn_return_book(v_xb, v_lib, 'good'); v_late_ret := 'worked';
+    BEGIN PERFORM pg_temp.give_back(v_xb, v_lib, 'good'); v_late_ret := 'worked';
     EXCEPTION WHEN OTHERS THEN v_late_ret := SQLERRM; END;
     SELECT count(*), max(amount) INTO v_late_n, v_late_amt FROM fine WHERE transaction_id = v_xb AND fine_type = 'overdue';
     -- (iv) again for a loan that already has an overdue fine (as the old bug left it, the loan marked overdue): the return still works
-    v_xc := fn_issue_book_direct(pg_temp.new_student('t38c'), NULL, v_book, v_lib);
+    v_xc := pg_temp.issue(pg_temp.new_student('t38c'), NULL, v_book, v_lib);
     UPDATE transaction SET date_borrowed = current_date - 18, due_date = current_date - 4, status = 'overdue' WHERE transaction_id = v_xc;
     INSERT INTO fine (transaction_id, fine_type, amount) VALUES (v_xc, 'overdue', 40);
-    BEGIN PERFORM fn_return_book(v_xc, v_lib, 'good'); v_legacy_ret := 'worked';
+    BEGIN PERFORM pg_temp.give_back(v_xc, v_lib, 'good'); v_legacy_ret := 'worked';
     EXCEPTION WHEN OTHERS THEN v_legacy_ret := SQLERRM; END;
     SELECT count(*) INTO v_legacy_n FROM fine WHERE transaction_id = v_xc AND fine_type = 'overdue';
     SELECT status INTO v_legacy_status FROM transaction WHERE transaction_id = v_xc;
 
     -- (v) a loan returned as lost already has its lost fine: a second one by hand is refused
-    v_xd := fn_issue_book_direct(pg_temp.new_student('t38d'), NULL, v_book, v_lib);
-    PERFORM fn_return_book(v_xd, v_lib, 'lost');
+    v_xd := pg_temp.issue(pg_temp.new_student('t38d'), NULL, v_book, v_lib);
+    PERFORM pg_temp.give_back(v_xd, v_lib, 'lost');
     BEGIN PERFORM fn_create_fine(v_xd, 'lost', 500, v_lib);
     EXCEPTION WHEN SQLSTATE 'LM001' THEN v_lost_dup := SQLERRM; END;
     SELECT count(*) INTO v_lost_n FROM fine WHERE transaction_id = v_xd AND fine_type = 'lost';
 
     -- (vi) a returned on-time loan: one overdue fine by hand is accepted, a second is refused
-    v_xe := fn_issue_book_direct(pg_temp.new_student('t38e'), NULL, v_book, v_lib);
-    PERFORM fn_return_book(v_xe, v_lib, 'good');
+    v_xe := pg_temp.issue(pg_temp.new_student('t38e'), NULL, v_book, v_lib);
+    PERFORM pg_temp.give_back(v_xe, v_lib, 'good');
     v_ok1 := fn_create_fine(v_xe, 'overdue', 30, v_lib);
     BEGIN PERFORM fn_create_fine(v_xe, 'overdue', 30, v_lib);
     EXCEPTION WHEN SQLSTATE 'LM001' THEN v_ok2 := SQLERRM; END;
@@ -1908,16 +1922,16 @@ BEGIN
     CALL borrow_book(v_s, v_b, v_admin, NULL, v_x);
     v_loan := v_x IS NOT NULL AND pg_temp.avail(v_b) = 4
       AND (SELECT status = 'borrowed' AND staff_id = v_admin FROM transaction WHERE transaction_id = v_x);
-    v_loan_audit := EXISTS (SELECT 1 FROM audit_log WHERE table_name = 'transaction' AND action = 'insert' AND record_id = v_x::text
+    v_loan_audit := EXISTS (SELECT 1 FROM audit_logs WHERE table_name = 'transaction' AND action = 'insert' AND record_id = v_x::text
                               AND actor_type = 'staff' AND actor_id = v_admin);
     v_back1 := pg_temp.no_actor();
     CALL return_book(v_x, v_admin, 'damaged', 25, v_fine);
     v_ret := v_fine IS NOT NULL AND pg_temp.avail(v_b) = 5
       AND (SELECT status = 'returned' FROM transaction WHERE transaction_id = v_x)
       AND (SELECT fine_type = 'damaged' AND amount = 25 FROM fine WHERE fine_id = v_fine);
-    v_ret_audit := EXISTS (SELECT 1 FROM audit_log WHERE table_name = 'transaction' AND action = 'update' AND record_id = v_x::text
+    v_ret_audit := EXISTS (SELECT 1 FROM audit_logs WHERE table_name = 'transaction' AND action = 'update' AND record_id = v_x::text
                              AND actor_type = 'staff' AND actor_id = v_admin AND detail -> 'status' ->> 'new' = 'returned');
-    v_fine_audit := EXISTS (SELECT 1 FROM audit_log WHERE table_name = 'fine' AND action = 'insert' AND record_id = v_fine::text
+    v_fine_audit := EXISTS (SELECT 1 FROM audit_logs WHERE table_name = 'fine' AND action = 'insert' AND record_id = v_fine::text
                               AND actor_type = 'staff' AND actor_id = v_admin);
     v_back2 := pg_temp.no_actor();
     -- A signed-in staff member stays signed in after the call.
@@ -1960,9 +1974,9 @@ DECLARE
   v_fine_gone boolean; v_fine_audit boolean; v_book_gone boolean; v_book_audit boolean; v_history text; v_restored boolean;
 BEGIN
   BEGIN
-    v_keep := fn_issue_book_direct(v_s1, NULL, v_used, v_lib);       -- a title with a loan
-    v_wrong := fn_issue_book_direct(v_s2, NULL, v_b2, v_lib);        -- a loan entered by mistake
-    v_fined := fn_issue_book_direct(v_s3, NULL, v_b3, v_lib);
+    v_keep := pg_temp.issue(v_s1, NULL, v_used, v_lib);       -- a title with a loan
+    v_wrong := pg_temp.issue(v_s2, NULL, v_b2, v_lib);        -- a loan entered by mistake
+    v_fined := pg_temp.issue(v_s3, NULL, v_b3, v_lib);
     v_fine := fn_create_fine(v_fined, 'damaged', 30, v_lib);         -- an unpaid fine added by mistake
     UPDATE security_switch SET is_on = true WHERE switch_name IN ('rls', 'shift');
     PERFORM pg_temp.act('', NULL);
@@ -1972,18 +1986,18 @@ BEGIN
     CALL delete_wrong_transaction(v_wrong, v_admin);
     v_tx_gone := NOT EXISTS (SELECT 1 FROM transaction WHERE transaction_id = v_wrong);
     v_copy_back := pg_temp.avail(v_b2) = 3;
-    v_tx_audit := EXISTS (SELECT 1 FROM audit_log WHERE table_name = 'transaction' AND action = 'delete' AND record_id = v_wrong::text
+    v_tx_audit := EXISTS (SELECT 1 FROM audit_logs WHERE table_name = 'transaction' AND action = 'delete' AND record_id = v_wrong::text
                             AND actor_type = 'staff' AND actor_id = v_admin);
     BEGIN CALL delete_wrong_transaction(-1, v_admin); EXCEPTION WHEN SQLSTATE 'LM002' THEN v_missing := 'refused'; END;
 
     PERFORM fn_delete_fine(v_fine, v_admin);
     v_fine_gone := NOT EXISTS (SELECT 1 FROM fine WHERE fine_id = v_fine);
-    v_fine_audit := EXISTS (SELECT 1 FROM audit_log WHERE table_name = 'fine' AND action = 'delete' AND record_id = v_fine::text
+    v_fine_audit := EXISTS (SELECT 1 FROM audit_logs WHERE table_name = 'fine' AND action = 'delete' AND record_id = v_fine::text
                               AND actor_type = 'staff' AND actor_id = v_admin);
 
     PERFORM fn_delete_book(v_free, v_admin);
     v_book_gone := NOT EXISTS (SELECT 1 FROM book WHERE book_id = v_free);
-    v_book_audit := EXISTS (SELECT 1 FROM audit_log WHERE table_name = 'book' AND action = 'delete' AND record_id = v_free::text
+    v_book_audit := EXISTS (SELECT 1 FROM audit_logs WHERE table_name = 'book' AND action = 'delete' AND record_id = v_free::text
                               AND actor_type = 'staff' AND actor_id = v_admin);
     -- A title with a loan: the rule's own sentence, not a foreign key error because the loan was hidden from the routine.
     BEGIN PERFORM fn_delete_book(v_used, v_admin); EXCEPTION WHEN SQLSTATE 'LM001' THEN v_history := SQLERRM; END;
@@ -2068,7 +2082,7 @@ BEGIN
   SELECT * INTO v_twenty FROM fn_login_lookup('someone.' || v_email, '10.44.0.1', 'member');
   SELECT * INTO v_own FROM fn_login_lookup(v_email, '10.44.0.1', 'member');
   -- A try made while the address is locked is not recorded.
-  SELECT status INTO v_status FROM fn_authenticate_user('another.' || v_email, '10.44.0.1', 'member', 'x');
+  SELECT status INTO v_status FROM authenticate_user('another.' || v_email, '10.44.0.1', 'member', 'x');
   SELECT count(*) INTO v_rows FROM login_attempt WHERE ip = '10.44.0.1' AND NOT success;
 
   -- The email's own count is still cleared by that email's success: 3 failures, a success, 2 failures leave 3 tries.
@@ -2116,13 +2130,13 @@ BEGIN
   END LOOP;
   SELECT count(*) INTO v_recorded FROM login_attempt WHERE email = v_email AND NOT success;
 
-  -- Sign-ins through fn_authenticate_user: 5 wrong tries lock; the lock then ends 15 minutes after the first of them.
-  FOR i IN 1..5 LOOP PERFORM 1 FROM fn_authenticate_user(v_unknown, '10.45.0.2', 'member', 'wrong-' || i); END LOOP;
+  -- Sign-ins through authenticate_user: 5 wrong tries lock; the lock then ends 15 minutes after the first of them.
+  FOR i IN 1..5 LOOP PERFORM 1 FROM authenticate_user(v_unknown, '10.45.0.2', 'member', 'wrong-' || i); END LOOP;
   UPDATE login_attempt SET attempted_at = now() - interval '14 minutes' WHERE ip = '10.45.0.2';
   SELECT * INTO v_locked FROM fn_login_lookup(v_unknown, '10.45.0.2', 'member');
   SELECT count(*), max(attempted_at) INTO v_rows_before, v_max_before FROM login_attempt WHERE ip = '10.45.0.2';
   FOR i IN 1..3 LOOP
-    SELECT status INTO v_status FROM fn_authenticate_user(v_unknown, '10.45.0.2', 'member', 'again-' || i);
+    SELECT status INTO v_status FROM authenticate_user(v_unknown, '10.45.0.2', 'member', 'again-' || i);
     IF v_status = 'locked' THEN v_locked_calls := v_locked_calls + 1; END IF;
   END LOOP;
   SELECT count(*), max(attempted_at) INTO v_rows_after, v_max_after FROM login_attempt WHERE ip = '10.45.0.2';
@@ -2133,7 +2147,7 @@ BEGIN
   PERFORM pg_temp.record(45, 'lock-out: wrong current-password tries are counted and refused once locked; tries made while locked are not recorded and do not extend the lock',
     v_recorded = 5 AND v_refused = 2 AND v_locked.locked AND v_locked_calls = 3
       AND v_rows_before = 5 AND v_rows_after = 5 AND v_max_after = v_max_before AND NOT v_freed.locked,
-    format('check_password-style tries: %s recorded (want 5), %s refused (want 2) | fn_authenticate_user: locked %s, then %s of 3 more tries answered locked, failure rows %s -> %s (want 5 -> 5), newest try moved %s | '
+    format('check_password-style tries: %s recorded (want 5), %s refused (want 2) | authenticate_user: locked %s, then %s of 3 more tries answered locked, failure rows %s -> %s (want 5 -> 5), newest try moved %s | '
            '2 minutes later locked %s (want false)',
            v_recorded, v_refused, v_locked.locked, v_locked_calls, v_rows_before, v_rows_after, v_max_after IS DISTINCT FROM v_max_before, v_freed.locked));
 EXCEPTION WHEN others THEN
@@ -2220,8 +2234,8 @@ DECLARE
   v_kept boolean; v_lib_refused int := 0; v_loan_gone boolean; v_fine_gone boolean; v_book_gone boolean;
 BEGIN
   BEGIN
-    v_x := fn_issue_book_direct(v_s1, NULL, v_b1, v_lib);
-    v_xf := fn_issue_book_direct(v_s2, NULL, v_b2, v_lib);
+    v_x := pg_temp.issue(v_s1, NULL, v_b1, v_lib);
+    v_xf := pg_temp.issue(v_s2, NULL, v_b2, v_lib);
     v_fine := fn_create_fine(v_xf, 'damaged', 30, v_lib);
     v_priv := has_function_privilege('lms_app', 'fn_delete_book(int, int)', 'EXECUTE')
            OR has_function_privilege('lms_app', 'fn_delete_fine(int, int)', 'EXECUTE')
@@ -2270,11 +2284,11 @@ END $$;
 
 -- ---------------------------------------------------------------------------
 -- 48. no actor (pgAdmin), row level security ON and the desk OPEN (shift rule on, hours set to all day, as in check 33):
---     fn_issue_book, fn_issue_book_direct, fn_return_book, fn_create_fine, fn_pay_fine and fn_waive_fine all work given a
+--     fn_issue_book, borrow_book, return_book, fn_create_fine, fn_pay_fine and fn_waive_fine all work given a
 --     staff id, the audit rows name the staff member and the settings are put back; a student actor is still refused
 -- ---------------------------------------------------------------------------
 CREATE FUNCTION pg_temp.audited(p_table text, p_id int, p_action text, p_staff int) RETURNS boolean LANGUAGE sql AS $$
-  SELECT EXISTS (SELECT 1 FROM lms.audit_log WHERE table_name = p_table AND record_id = p_id::text AND action = p_action
+  SELECT EXISTS (SELECT 1 FROM lms.audit_logs WHERE table_name = p_table AND record_id = p_id::text AND action = p_action
                    AND actor_type = 'staff' AND actor_id = p_staff)
 $$;
 
@@ -2299,8 +2313,8 @@ BEGIN
     -- Fixtures first, while nothing is switched on.
     v_req := fn_create_request(v_s_req, NULL, v_b_req);
     PERFORM fn_approve_request(v_req, v_lib, current_date + 1, '09:00', 'Ready', 'Your book is ready for pickup.');
-    v_x_ret := fn_issue_book_direct(v_s_ret, NULL, v_b_ret, v_lib);
-    v_x_fine := fn_issue_book_direct(v_s_fine, NULL, v_b_fine, v_lib);
+    v_x_ret := pg_temp.issue(v_s_ret, NULL, v_b_ret, v_lib);
+    v_x_fine := pg_temp.issue(v_s_fine, NULL, v_b_fine, v_lib);
     v_fp := fn_create_fine(v_x_fine, 'damaged', 20, v_lib);
     v_fw := fn_create_fine(v_x_fine, 'damaged', 25, v_lib);
 
@@ -2313,11 +2327,11 @@ BEGIN
     v_open := fn_within_shift();
     PERFORM pg_temp.act('', NULL);
 
-    v_direct := fn_issue_book_direct(v_s_dir, NULL, v_b_dir, v_lib);
+    v_direct := pg_temp.issue(v_s_dir, NULL, v_b_dir, v_lib);
     v_back := v_back AND pg_temp.no_actor();
     v_issued := fn_issue_book(v_req, v_lib);
     v_back := v_back AND pg_temp.no_actor();
-    v_ret_fine := fn_return_book(v_x_ret, v_lib, 'damaged', 25);
+    v_ret_fine := pg_temp.give_back(v_x_ret, v_lib, 'damaged', 25);
     v_back := v_back AND pg_temp.no_actor();
     v_new_fine := fn_create_fine(v_x_fine, 'damaged', 30, v_lib);
     v_back := v_back AND pg_temp.no_actor();
@@ -2339,9 +2353,9 @@ BEGIN
 
     -- A student who passes a staff id is refused by all six, and stays the acting student (not turned into the staff member).
     PERFORM pg_temp.act('student', v_s_ret);
-    BEGIN PERFORM fn_issue_book_direct(v_s_dir, NULL, v_b_dir, v_lib); EXCEPTION WHEN SQLSTATE 'LM004' THEN v_refused := v_refused + 1; END;
+    BEGIN PERFORM pg_temp.issue(v_s_dir, NULL, v_b_dir, v_lib); EXCEPTION WHEN SQLSTATE 'LM004' THEN v_refused := v_refused + 1; END;
     BEGIN PERFORM fn_issue_book(v_req, v_lib); EXCEPTION WHEN SQLSTATE 'LM004' THEN v_refused := v_refused + 1; END;
-    BEGIN PERFORM fn_return_book(v_x_ret, v_lib, 'good'); EXCEPTION WHEN SQLSTATE 'LM004' THEN v_refused := v_refused + 1; END;
+    BEGIN PERFORM pg_temp.give_back(v_x_ret, v_lib, 'good'); EXCEPTION WHEN SQLSTATE 'LM004' THEN v_refused := v_refused + 1; END;
     BEGIN PERFORM fn_create_fine(v_x_fine, 'damaged', 5, v_lib); EXCEPTION WHEN SQLSTATE 'LM004' THEN v_refused := v_refused + 1; END;
     BEGIN PERFORM fn_pay_fine(v_fp, v_lib); EXCEPTION WHEN SQLSTATE 'LM004' THEN v_refused := v_refused + 1; END;
     BEGIN PERFORM fn_waive_fine(v_fw, v_admin, 'test'); EXCEPTION WHEN SQLSTATE 'LM004' THEN v_refused := v_refused + 1; END;
@@ -2350,14 +2364,14 @@ BEGIN
     RAISE EXCEPTION 'undo' USING ERRCODE = 'LM999';
   EXCEPTION WHEN SQLSTATE 'LM999' THEN NULL;
   END;
-  PERFORM pg_temp.record(48, 'no actor (pgAdmin), RLS on and the desk open: fn_issue_book, fn_issue_book_direct, fn_return_book, fn_create_fine, fn_pay_fine and fn_waive_fine work, audit the staff member and put the settings back; a student actor is refused',
+  PERFORM pg_temp.record(48, 'no actor (pgAdmin), RLS on and the desk open: fn_issue_book, borrow_book, return_book, fn_create_fine, fn_pay_fine and fn_waive_fine work, audit the staff member and put the settings back; a student actor is refused',
     v_on AND v_open AND v_direct_ok AND v_issue_ok AND v_return_ok AND v_create_ok AND v_pay_ok AND v_waive_ok AND v_back
       AND v_refused = 6 AND v_still_student,
-    format('rls and shift on %s, desk open %s | fn_issue_book_direct %s, fn_issue_book %s, fn_return_book %s, fn_create_fine %s, fn_pay_fine %s, fn_waive_fine %s (each worked and its audit rows name the staff member) | settings back after every call %s | '
+    format('rls and shift on %s, desk open %s | borrow_book %s, fn_issue_book %s, return_book %s, fn_create_fine %s, fn_pay_fine %s, fn_waive_fine %s (each worked and its audit rows name the staff member) | settings back after every call %s | '
            'a student actor refused by %s of 6, still the student afterwards %s',
            v_on, v_open, v_direct_ok, v_issue_ok, v_return_ok, v_create_ok, v_pay_ok, v_waive_ok, v_back, v_refused, v_still_student));
 EXCEPTION WHEN others THEN
-  PERFORM pg_temp.record(48, 'no actor (pgAdmin), RLS on and the desk open: fn_issue_book, fn_issue_book_direct, fn_return_book, fn_create_fine, fn_pay_fine and fn_waive_fine work, audit the staff member and put the settings back; a student actor is refused', false, SQLERRM);
+  PERFORM pg_temp.record(48, 'no actor (pgAdmin), RLS on and the desk open: fn_issue_book, borrow_book, return_book, fn_create_fine, fn_pay_fine and fn_waive_fine work, audit the staff member and put the settings back; a student actor is refused', false, SQLERRM);
 END $$;
 
 -- ---------------------------------------------------------------------------
@@ -2498,7 +2512,7 @@ DECLARE
   v_sys text := 'refused'; v_staff text := 'passes'; v_nobody text := 'passes'; v_adm text := 'refused'; v_policy boolean;
 BEGIN
   BEGIN
-    v_x := fn_issue_book_direct(v_s, NULL, v_b, v_lib);
+    v_x := pg_temp.issue(v_s, NULL, v_b, v_lib);
     -- Closed all day today, rule on (the same set-up as checks 33 and 43).
     UPDATE library_setting SET setting_value = ((extract(isodow FROM now() AT TIME ZONE 'Asia/Manila')::int % 7) + 1)::text WHERE setting_key = 'shift_days';
     UPDATE library_setting SET setting_value = '00:00' WHERE setting_key = 'shift_start';
@@ -2539,9 +2553,9 @@ SELECT CASE WHEN pass THEN 'PASS' ELSE 'FAIL' END || '  ' || lpad(n::text, 2) ||
   FROM t_result ORDER BY n;
 SELECT format('%s of %s checks passed', count(*) FILTER (WHERE pass), count(*)) FROM t_result;
 \echo ''
-\echo 'Who did what during the tests (audit_log, grouped):'
+\echo 'Who did what during the tests (audit_logs, grouped):'
 SELECT format('  %-7s %-4s %-6s %-15s %s row(s)', a.actor_type, coalesce(a.actor_id::text, '-'), a.action, a.table_name, count(*))
-  FROM audit_log a, t_meta m
+  FROM audit_logs a, t_meta m
  WHERE a.audit_id > m.audit_from
  GROUP BY a.actor_type, a.actor_id, a.action, a.table_name
  ORDER BY a.actor_type, a.actor_id NULLS FIRST, a.table_name, a.action;

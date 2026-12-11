@@ -29,11 +29,11 @@ $$;
 
 -- Give every audit row written since the last call the time the event happened in the story.
 CREATE TEMP TABLE seed_cursor (last_id bigint NOT NULL);
-INSERT INTO seed_cursor SELECT coalesce(max(audit_id), 0) FROM lms.audit_log;
+INSERT INTO seed_cursor SELECT coalesce(max(audit_id), 0) FROM lms.audit_logs;
 CREATE FUNCTION pg_temp.stamp(p_at timestamptz) RETURNS void LANGUAGE plpgsql AS $$
 BEGIN
-  UPDATE lms.audit_log SET created_at = p_at WHERE audit_id > (SELECT last_id FROM seed_cursor);
-  UPDATE seed_cursor SET last_id = (SELECT coalesce(max(audit_id), 0) FROM lms.audit_log);
+  UPDATE lms.audit_logs SET created_at = p_at WHERE audit_id > (SELECT last_id FROM seed_cursor);
+  UPDATE seed_cursor SET last_id = (SELECT coalesce(max(audit_id), 0) FROM lms.audit_logs);
 END $$;
 
 -- ---------------------------------------------------------------------------

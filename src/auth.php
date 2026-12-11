@@ -280,11 +280,11 @@ function passwords_in_db(): bool
 function check_credentials(string $kind, string $email, string $password, ?string $ip): array
 {
     if (passwords_in_db()) {
-        // fn_authenticate_user never raises an error, so the typed password cannot end up in an error log.
-        $r = q_row('SELECT * FROM fn_authenticate_user(:e, CAST(:ip AS inet), :k, :p)',
+        // authenticate_user never raises an error, so the typed password cannot end up in an error log.
+        $r = q_row('SELECT * FROM authenticate_user(:e, CAST(:ip AS inet), :k, :p)',
                    [':e' => $email, ':ip' => $ip, ':k' => $kind, ':p' => $password]);
         if (($r['status'] ?? 'error') === 'error') {
-            log_line('sign-in: fn_authenticate_user failed, SQLSTATE ' . ($r['error_code'] ?? 'unknown') . ' (is pgcrypto reachable by lms_owner?)');
+            log_line('sign-in: authenticate_user failed, SQLSTATE ' . ($r['error_code'] ?? 'unknown') . ' (is pgcrypto reachable by lms_owner?)');
         }
         return ['status' => (string) ($r['status'] ?? 'error'), 'left' => (int) ($r['tries_left'] ?? 0), 'minutes' => (int) ($r['lock_minutes'] ?? 15),
                 'type' => $r['user_type'] ?? null, 'id' => isset($r['user_id']) ? (int) $r['user_id'] : null,
@@ -388,15 +388,15 @@ function mask_email(string $email): string
 }
 
 /**
- * Make a one-time code (fn_generate_otp) and email it. Returns an error sentence, or null when the code was sent.
+ * Make a one-time code (generate_otp) and email it. Returns an error sentence, or null when the code was sent.
  * Only a hash of the code is stored; the code itself lives only in the email.
  */
 function otp_send(string $type, int $id): ?string
 {
-    $r = q_row('SELECT * FROM fn_generate_otp(:t, :id, CAST(:ip AS inet))', [':t' => $type, ':id' => $id, ':ip' => client_ip()]);
+    $r = q_row('SELECT * FROM generate_otp(:t, :id, CAST(:ip AS inet))', [':t' => $type, ':id' => $id, ':ip' => client_ip()]);
     $status = (string) ($r['status'] ?? 'error');
     if ($status === 'error') {
-        log_line('sign-in code: fn_generate_otp failed, SQLSTATE ' . ($r['error_code'] ?? 'unknown'));
+        log_line('sign-in code: generate_otp failed, SQLSTATE ' . ($r['error_code'] ?? 'unknown'));
     }
     if ($status === 'limit') {
         return 'Too many sign-in codes were sent in the last hour. Wait a while, or visit the library desk.';

@@ -1,4 +1,4 @@
--- 01_schema.sql: the 15 tables of docs/SPEC.md part 1, with every rule the database can enforce on its own.
+-- 01_schema.sql: the 17 tables of docs/SPEC.md part 1, with every rule the database can enforce on its own.
 -- Safe to re-run: it drops and recreates the lms schema.
 \set ON_ERROR_STOP on
 SET client_min_messages = warning;
@@ -236,8 +236,8 @@ CREATE TABLE library_setting (
   description   text
 );
 
-CREATE TABLE audit_log (
-  audit_id   bigint GENERATED ALWAYS AS IDENTITY CONSTRAINT pk_audit_log PRIMARY KEY,
+CREATE TABLE audit_logs (
+  audit_id   bigint GENERATED ALWAYS AS IDENTITY CONSTRAINT pk_audit_logs PRIMARY KEY,
   actor_type varchar(10) NOT NULL,
   actor_id   int,
   action     text        NOT NULL,
@@ -247,9 +247,9 @@ CREATE TABLE audit_log (
   created_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT ck_audit_actor_type CHECK (actor_type IN ('staff', 'student', 'teacher', 'system'))
 );
-CREATE INDEX ix_audit_created ON audit_log (created_at DESC);
-CREATE INDEX ix_audit_table   ON audit_log (table_name, record_id);
-CREATE INDEX ix_audit_actor   ON audit_log (actor_type, actor_id);
+CREATE INDEX ix_audit_created ON audit_logs (created_at DESC);
+CREATE INDEX ix_audit_table   ON audit_logs (table_name, record_id);
+CREATE INDEX ix_audit_actor   ON audit_logs (actor_type, actor_id);
 
 CREATE TABLE login_attempt (
   attempt_id   bigint GENERATED ALWAYS AS IDENTITY CONSTRAINT pk_login_attempt PRIMARY KEY,
@@ -264,7 +264,7 @@ CREATE INDEX ix_login_attempt_email_ip ON login_attempt (email, ip, attempted_at
 CREATE INDEX ix_login_attempt_ip       ON login_attempt (ip, attempted_at);
 
 -- Forgot-password links. Only the sha256 of the token is stored; the token itself is only in the email.
--- No audit trigger on purpose: it would copy token_hash into audit_log. The routines in 04b_auth.sql
+-- No audit trigger on purpose: it would copy token_hash into audit_logs. The routines in 04b_auth.sql
 -- write their own audit rows instead.
 CREATE TABLE password_reset (
   reset_id     bigint GENERATED ALWAYS AS IDENTITY CONSTRAINT pk_password_reset PRIMARY KEY,
@@ -287,7 +287,7 @@ CREATE INDEX ix_password_reset_staff   ON password_reset (staff_id);
 CREATE INDEX ix_password_reset_ip      ON password_reset (ip, requested_at);
 
 -- One-time sign-in codes (04d_security.sql, OTP_LOGIN in .env). Only a bcrypt hash of the 6-digit code is stored.
--- Written only by fn_generate_otp and fn_verify_otp; no audit trigger on purpose (those routines write audit rows
+-- Written only by generate_otp and verify_otp; no audit trigger on purpose (those routines write audit rows
 -- of their own, without any code or hash).
 CREATE TABLE user_otps (
   otp_id     bigint GENERATED ALWAYS AS IDENTITY CONSTRAINT pk_user_otps PRIMARY KEY,
@@ -356,31 +356,3 @@ END $$;
 CREATE TRIGGER trg_staff_email   BEFORE INSERT OR UPDATE OF email ON staff   FOR EACH ROW EXECUTE FUNCTION fn_normalize_email();
 CREATE TRIGGER trg_student_email BEFORE INSERT OR UPDATE OF email ON student FOR EACH ROW EXECUTE FUNCTION fn_normalize_email();
 CREATE TRIGGER trg_teacher_email BEFORE INSERT OR UPDATE OF email ON teacher FOR EACH ROW EXECUTE FUNCTION fn_normalize_email();
-
--- Members sign in with one form, so a student email can never equal a teacher email.
--- (04b_auth.sql replaces this function so a staff email is also kept apart, and adds the matching trigger on staff.)
-CREATE FUNCTION fn_member_email_unique() RETURNS trigger
-LANGUAGE plpgsql AS $$
-DECLARE
-  v_email text := lower(btrim(NEW.email));
-BEGIN
-  -- Serialise two sign-ups with the same email arriving at the same moment.
-  PERFORM pg_advisory_xact_lock(hashtext('member-email:' || v_email));
-  IF TG_TABLE_NAME = 'student' THEN
-    IF EXISTS (SELECT 1 FROM lms.teacher t WHERE lower(t.email) = v_email) THEN
-      RAISE EXCEPTION USING ERRCODE = 'LM001',
-        MESSAGE = format('The email %s already belongs to a teacher. Use a different email.', v_email);
-    END IF;
-  ELSE
-    IF EXISTS (SELECT 1 FROM lms.student s WHERE lower(s.email) = v_email) THEN
-      RAISE EXCEPTION USING ERRCODE = 'LM001',
-        MESSAGE = format('The email %s already belongs to a student. Use a different email.', v_email);
-    END IF;
-  END IF;
-  RETURN NEW;
-END $$;
-
-CREATE TRIGGER trg_student_member_email BEFORE INSERT OR UPDATE OF email ON student
-  FOR EACH ROW EXECUTE FUNCTION fn_member_email_unique();
-CREATE TRIGGER trg_teacher_member_email BEFORE INSERT OR UPDATE OF email ON teacher
-  FOR EACH ROW EXECUTE FUNCTION fn_member_email_unique();
